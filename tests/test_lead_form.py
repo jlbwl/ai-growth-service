@@ -73,23 +73,64 @@ def test_variant_phone_gets_same_promo_hash(client, fake_promo, db_session) -> N
     assert len(leads) == 1
     assert leads[0].phone_hash == fake_promo.hash_by_phone["13800138000"]
     # leadId 以 promo 为准：第二次提交复用了 promo 回传的首条 leadId
-    assert leads[0].id == fake_promo.lead_id_by_phone["13800138000"]
+    assert leads[0].id == fake_promo.lead_id_by_key[("13800138000", "douyin", "test-p1")]
     assert leads[0].is_first_touch is True
 
 
-def test_promo_returns_two_ids_keeps_two_rows(client, fake_promo, db_session) -> None:
-    """若 promo 侧确实新建了两条（无同号唯一键），本地就以它回传的两个 leadId 各落一行。"""
+def test_business_key_wins_even_if_promo_returns_new_id(client, fake_promo, db_session) -> None:
+    """promo 回传抖动（同号同渠道同活动却给了新 leadId）时，本地仍只保留首次那行。"""
     from app.db.models import Lead
 
     fake_promo.reuse_lead_id = False
     client.post("/p/test-p1", data={"phone": "13800138000", "ch": "douyin", "agree": "1", "requestId": "a"})
     client.post("/p/test-p1", data={"phone": "13800138000", "ch": "douyin", "agree": "1", "requestId": "b"})
 
+    leads = db_session.query(Lead).all()
+    assert len(leads) == 1
+    assert leads[0].id == fake_promo.calls[0]["leadId"]
+    assert leads[0].is_first_touch is True
+
+
+def test_same_phone_two_channels_keeps_two_rows(client, fake_promo, db_session) -> None:
+    """同号跨渠道必须各留一行：否则"哪个渠道带来的人多"永远算不清。"""
+    from app.db.models import Lead
+
+    client.post("/p/test-p1", data={"phone": "13800138000", "ch": "douyin", "agree": "1", "requestId": "c1"})
+    client.post(
+        "/p/test-p1",
+        data={"phone": "13800138000", "ch": "xiaohongshu", "agree": "1", "requestId": "c2"},
+    )
+
     leads = db_session.query(Lead).order_by(Lead.created_at).all()
     assert len(leads) == 2
-    assert {x.id for x in leads} == {c["leadId"] for c in fake_promo.calls}
+    assert [x.channel for x in leads] == ["douyin", "xiaohongshu"]
+    # 两条 id 分别等于 promo 两次回传的 id，且互不相同
+    assert [x.id for x in leads] == [c["leadId"] for c in fake_promo.calls]
+    assert leads[0].id != leads[1].id
     assert leads[0].is_first_touch is True
     assert leads[1].is_first_touch is False
+
+
+def test_same_phone_two_campaigns_keeps_two_rows(client, fake_promo, db_session) -> None:
+    from app.db.models import Lead
+
+    client.post("/p/a1", data={"phone": "13800138000", "ch": "douyin", "agree": "1", "requestId": "k1"})
+    client.post("/p/a2", data={"phone": "13800138000", "ch": "douyin", "agree": "1", "requestId": "k2"})
+
+    leads = db_session.query(Lead).all()
+    assert len(leads) == 2
+    assert {x.campaign_id for x in leads} == {"a1", "a2"}
+
+
+def test_different_phones_two_rows(client, fake_promo, db_session) -> None:
+    from app.db.models import Lead
+
+    client.post("/p/test-p1", data={"phone": "13800138000", "ch": "douyin", "agree": "1", "requestId": "p1"})
+    client.post("/p/test-p1", data={"phone": "13900139000", "ch": "douyin", "agree": "1", "requestId": "p2"})
+
+    leads = db_session.query(Lead).all()
+    assert len(leads) == 2
+    assert {x.phone_tail for x in leads} == {"8000", "9000"}
 
 
 def test_same_request_id_is_idempotent(client, fake_promo, db_session) -> None:
@@ -103,7 +144,7 @@ def test_same_request_id_is_idempotent(client, fake_promo, db_session) -> None:
     leads = db_session.query(Lead).all()
     assert len(leads) == 1
     assert leads[0].request_id == "idem-1"
-    assert leads[0].id == fake_promo.lead_id_by_phone["13800138000"]
+    assert leads[0].id == fake_promo.lead_id_by_key[("13800138000", "douyin", "test-p1")]
     assert len(fake_promo.calls) == 1, "第二次提交不应再调用 promo"
 
 

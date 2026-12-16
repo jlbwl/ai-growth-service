@@ -74,8 +74,15 @@ class Message(Base):
 
 class Lead(Base):
     __tablename__ = "leads"
-    # 幂等：同渠道下同一个 request_id 视为同一次提交（NULL 不参与唯一，历史/无 id 提交不受限）
-    __table_args__ = (UniqueConstraint("channel", "request_id", name="uniq_lead_channel_request"),)
+    # 两道去重键：
+    # 1) (channel, request_id) 同一次提交的重试（NULL 不参与唯一）
+    # 2) (channel, campaign_id, phone_hash) 同人同渠道同活动只留一条；phone_hash 为 NULL 时不参与
+    __table_args__ = (
+        UniqueConstraint("channel", "request_id", name="uniq_lead_channel_request"),
+        UniqueConstraint(
+            "channel", "campaign_id", "phone_hash", name="uniq_lead_channel_campaign_phone"
+        ),
+    )
 
     # leadId 由本系统生成（lead_<ts>_<rand>），与 promo 侧同名字段一一对应
     id: Mapped[str] = mapped_column(String(64), primary_key=True)

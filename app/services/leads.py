@@ -65,6 +65,27 @@ def find_by_phone_hash(session: Session, phone_hash: str) -> Optional[Lead]:
     return session.execute(stmt).scalars().first()
 
 
+def find_by_business_key(
+    session: Session, channel: str, campaign_id: str, phone_hash: str
+) -> Optional[Lead]:
+    """业务去重键：同号 + 同渠道 + 同活动只应有一条线索。
+
+    这是归因的根：抖音和小红书各来一次必须各留一行，否则"哪个渠道带来的人多"
+    就永远算不清；反过来同渠道同活动重复提交不该刷出两条。
+    """
+    stmt = (
+        select(Lead)
+        .where(
+            Lead.channel == channel,
+            Lead.campaign_id == campaign_id,
+            Lead.phone_hash == phone_hash,
+        )
+        .order_by(Lead.created_at.asc())
+        .limit(1)
+    )
+    return session.execute(stmt).scalars().first()
+
+
 def find_by_request_id(session: Session, channel: str, request_id: str) -> Optional[Lead]:
     """提交幂等键：同渠道 + 同 request_id 只应有一条线索。"""
     stmt = select(Lead).where(Lead.channel == channel, Lead.request_id == request_id).limit(1)
@@ -129,10 +150,13 @@ def create_lead(
     promo 失败就**整体失败**（抛 AppError，调用方返回 5xx/4xx），本地不写任何行——
     半条线索既不能去重也不能回流，只会让运营误以为留资成功。
 
-    两条幂等约定：
-    1. 同 (channel, request_id) 重复提交 → 直接返回首条，不新建、不再调 promo；
-    2. leadId 归属以 promo 为准：promo 已有同号记录时会回传它自己的 leadId，
-       本地若坚持用自己的新 id，两边就分叉了（revoke / events 回填都对不上）。
+    两道去重键，优先级与场景不同：
+    1. `(channel, request_id)` —— 第一道，**同一次提交的重试**（用户连点、网络重发）。
+       命中后直接返回首条，既不新建也不再调 promo，纯本地开销。
+    2. `(channel, campaign_id, phone_hash)` —— 第二道，**同一个人在同渠道同活动再留一次**。
+       因为 growth 不持有手机号哈希密钥，phone_hash 只有 promo 能算，
+       所以这道必须调完 promo 才知道是否命中；命中则复用首次那行（不新增）。
+    3. leadId 归属仍以 promo 为准：两侧靠它逐条对齐（revoke / events 回填）。
     """
     normalized = normalize_phone(phone)
     if not normalized.ok:
@@ -188,7 +212,18 @@ def create_lead(
         logger.info("[lead] 采用 promo 回传 leadId 本地=%s promo=%s", lead_id, promo_lead_id)
         lead_id = promo_lead_id
 
-    lead = session.get(Lead, lead_id)
+    # 业务键优先：即便 promo 这次回传了新的 leadId，同渠道同活动同号也只留首次那行
+    lead = find_by_business_key(session, channel, campaign_id, promo_hash)
+    if lead is not None and lead.id != lead_id:
+        logger.warning(
+            "[lead] 业务键命中但 leadId 不一致 本地=%s promo=%s channel=%s campaign=%s",
+            lead.id,
+            lead_id,
+            channel,
+            campaign_id,
+        )
+    if lead is None:
+        lead = session.get(Lead, lead_id)
     if lead is None:
         # 首触判定按 promo 回传的哈希在本地比：哈希来自 promo，"是否本系统首条"仍由本地判定
         prior = find_by_phone_hash(session, promo_hash)

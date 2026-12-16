@@ -95,19 +95,21 @@ class FakePromo:
     def __init__(self) -> None:
         self.calls: list[Dict[str, Any]] = []
         self.hash_by_phone: Dict[str, str] = {}
-        self.lead_id_by_phone: Dict[str, str] = {}
+        # 与 promo 的 uniq_lead_source_phone_channel_campaign 同构：键是 (号, 渠道, 活动)
+        self.lead_id_by_key: Dict[tuple[str, str, str], str] = {}
         self.reuse_lead_id = True
 
     def upsert_lead(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         self.calls.append(payload)
         phone = str(payload["phone"])
         digest = self.hash_by_phone.setdefault(phone, hashlib.sha256(phone.encode()).hexdigest())
-        known = self.lead_id_by_phone.get(phone)
+        key = (phone, str(payload.get("channel") or ""), str(payload.get("campaignId") or ""))
+        known = self.lead_id_by_key.get(key)
         if known and self.reuse_lead_id:
             promo_lead_id, is_new = known, False
         else:
             promo_lead_id, is_new = str(payload["leadId"]), True
-            self.lead_id_by_phone[phone] = promo_lead_id
+            self.lead_id_by_key[key] = promo_lead_id
         return {
             "leadId": promo_lead_id,
             "phoneHash": digest,
