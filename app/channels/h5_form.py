@@ -7,10 +7,10 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
 from typing import Any, Dict, List
 
 from app.channels.base import Capabilities, ChannelAdapter, InboundMessage, SendResult
+from app.core.clock import now_cn
 from app.core.security import constant_time_eq
 
 
@@ -33,7 +33,7 @@ class H5FormAdapter(ChannelAdapter):
                 channel=self.channel,
                 provider_msg_id=str(payload.get("requestId") or uuid.uuid4().hex),
                 content=str(payload.get("message") or "表单留资"),
-                occurred_at=datetime.utcnow(),
+                occurred_at=now_cn(),
                 channel_user_id="",
                 campaign_id=str(payload.get("campaignId") or ""),
                 raw={"campaignId": payload.get("campaignId", "")},

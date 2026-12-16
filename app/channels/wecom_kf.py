@@ -21,6 +21,7 @@ from app.channels.base import (
     InboundMessage,
     SendResult,
 )
+from app.core.clock import now_cn
 from app.core.security import verify_wecom_signature
 
 
@@ -59,4 +60,4 @@ class WeComKfAdapter(ChannelAdapter):
 
     @staticmethod
     def now() -> datetime:
-        return datetime.utcnow()
+        return now_cn()

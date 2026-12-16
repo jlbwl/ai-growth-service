@@ -25,10 +25,12 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
+from app.core.clock import now_cn
+
 
 def utcnow() -> datetime:
-    """统一用 UTC naive 存库，展示层再转 +08:00（避免本地时区漂移）。"""
-    return datetime.utcnow()
+    """历史别名：保留名字但改为东八区口径，避免遗漏的 default 仍走 UTC。"""
+    return now_cn()
 
 
 class Base(DeclarativeBase):
@@ -72,9 +74,12 @@ class Message(Base):
 
 class Lead(Base):
     __tablename__ = "leads"
+    # 幂等：同渠道下同一个 request_id 视为同一次提交（NULL 不参与唯一，历史/无 id 提交不受限）
+    __table_args__ = (UniqueConstraint("channel", "request_id", name="uniq_lead_channel_request"),)
 
     # leadId 由本系统生成（lead_<ts>_<rand>），与 promo 侧同名字段一一对应
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    request_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     phone_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
     phone_tail: Mapped[str] = mapped_column(String(4), nullable=False, default="")
     channel: Mapped[str] = mapped_column(String(32), nullable=False, index=True)

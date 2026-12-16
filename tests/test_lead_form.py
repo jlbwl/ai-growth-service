@@ -6,6 +6,7 @@ import json
 import logging
 import threading
 import time
+from datetime import UTC
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any, Dict, Generator, Tuple
 
@@ -13,27 +14,39 @@ import pytest
 
 
 class FakePromo:
-    """替代真实 PromoClient：模拟 promo 侧算哈希并返回契约形状。
+    """替代真实 PromoClient：模拟 promo 侧算哈希、并模拟同号唯一键行为。
 
-    growth 已不再本地算哈希，所以哈希必须由"promo"回传——这里要验证的是
+    growth 不再本地算哈希，哈希必须由"promo"回传——验证的是
     "本地存的是 promo 返回的值"，而不是"增长侧算法对不对"。
+
+    reuse_lead_id=True 模拟线上真实行为：promo 的
+    uniq_lead_source_phone_channel_campaign 让同号只保留一行，
+    再次提交会回传那一行原有的 leadId（isNewLead=False）。
     """
 
     def __init__(self) -> None:
         self.calls: list[Dict[str, Any]] = []
         self.hash_by_phone: Dict[str, str] = {}
+        self.lead_id_by_phone: Dict[str, str] = {}
+        self.reuse_lead_id = True
 
     def upsert_lead(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         self.calls.append(payload)
         phone = str(payload["phone"])
         digest = self.hash_by_phone.setdefault(phone, hashlib.sha256(phone.encode()).hexdigest())
+        known = self.lead_id_by_phone.get(phone)
+        if known and self.reuse_lead_id:
+            promo_lead_id, is_new = known, False
+        else:
+            promo_lead_id, is_new = str(payload["leadId"]), True
+            self.lead_id_by_phone[phone] = promo_lead_id
         return {
-            "leadId": payload["leadId"],
+            "leadId": promo_lead_id,
             "phoneHash": digest,
             "phoneTail": phone[-4:],
             "matchStatus": "unmatched",
             "leadStatus": "unverified",
-            "isNewLead": True,
+            "isNewLead": is_new,
             "phoneEncStored": True,
         }
 
@@ -160,6 +173,7 @@ def test_submit_with_agree_creates_lead_and_syncs(client, fake_promo, db_session
 
 
 def test_variant_phone_gets_same_promo_hash(client, fake_promo, db_session) -> None:
+    """两种写法 + 不同 requestId，但 promo 同号只保留一行，本地也必须只有一行。"""
     from app.db.models import Lead
 
     client.post("/p/test-p1", data={"phone": "13800138000", "ch": "douyin", "agree": "1", "requestId": "a"})
@@ -169,12 +183,72 @@ def test_variant_phone_gets_same_promo_hash(client, fake_promo, db_session) -> N
     )
 
     leads = db_session.query(Lead).all()
+    assert len(leads) == 1
+    assert leads[0].phone_hash == fake_promo.hash_by_phone["13800138000"]
+    # leadId 以 promo 为准：第二次提交复用了 promo 回传的首条 leadId
+    assert leads[0].id == fake_promo.lead_id_by_phone["13800138000"]
+    assert leads[0].is_first_touch is True
+
+
+def test_promo_returns_two_ids_keeps_two_rows(client, fake_promo, db_session) -> None:
+    """若 promo 侧确实新建了两条（无同号唯一键），本地就以它回传的两个 leadId 各落一行。"""
+    from app.db.models import Lead
+
+    fake_promo.reuse_lead_id = False
+    client.post("/p/test-p1", data={"phone": "13800138000", "ch": "douyin", "agree": "1", "requestId": "a"})
+    client.post("/p/test-p1", data={"phone": "13800138000", "ch": "douyin", "agree": "1", "requestId": "b"})
+
+    leads = db_session.query(Lead).order_by(Lead.created_at).all()
     assert len(leads) == 2
-    # 两种写法规范化后是同一个号 → promo 返回同一个哈希 → 本地两行哈希一致
-    assert leads[0].phone_hash == leads[1].phone_hash == fake_promo.hash_by_phone["13800138000"]
-    # 第二次同号：不再算首触
+    assert {x.id for x in leads} == {c["leadId"] for c in fake_promo.calls}
     assert leads[0].is_first_touch is True
     assert leads[1].is_first_touch is False
+
+
+def test_same_request_id_is_idempotent(client, fake_promo, db_session) -> None:
+    """同一 requestId 重发：本地 1 行，且第二次不再打 promo。"""
+    from app.db.models import Lead
+
+    data = {"phone": "13800138000", "ch": "douyin", "agree": "1", "requestId": "idem-1"}
+    assert client.post("/p/test-p1", data=data).status_code == 200
+    assert client.post("/p/test-p1", data=data).status_code == 200
+
+    leads = db_session.query(Lead).all()
+    assert len(leads) == 1
+    assert leads[0].request_id == "idem-1"
+    assert leads[0].id == fake_promo.lead_id_by_phone["13800138000"]
+    assert len(fake_promo.calls) == 1, "第二次提交不应再调用 promo"
+
+
+def test_persisted_times_are_cn_not_utc(client, fake_promo, db_session) -> None:
+    """落库时间必须是东八区：与 now_cn() 差 <60s，且明显不是 UTC（差约 8 小时）。"""
+    from datetime import datetime
+
+    from app.core.clock import now_cn
+    from app.db.models import Lead
+
+    client.post("/p/test-p1", data={"phone": "13800138000", "ch": "douyin", "agree": "1", "requestId": "t1"})
+    lead = db_session.query(Lead).one()
+
+    assert abs((lead.created_at - now_cn()).total_seconds()) < 60
+    assert abs((lead.consent_at - now_cn()).total_seconds()) < 60
+    assert lead.promo_synced_at is not None
+    assert abs((lead.promo_synced_at - now_cn()).total_seconds()) < 60
+
+    utc_now = datetime.now(UTC).replace(tzinfo=None)
+    assert abs((lead.created_at - utc_now).total_seconds()) > 7 * 3600, "落库时间仍是 UTC"
+
+
+def test_json_endpoint_uses_campaign_id_not_cp(client, fake_promo, db_session) -> None:
+    """campaignId 只认 campaignId 字段，cp 参数已废弃。"""
+    from app.db.models import Lead
+
+    resp = client.post(
+        "/api/leads",
+        json={"phone": "13800138000", "ch": "douyin", "agree": True, "campaignId": "c-1", "cp": "legacy"},
+    )
+    assert resp.status_code == 200
+    assert db_session.query(Lead).one().campaign_id == "c-1"
 
 
 @pytest.mark.parametrize("path", ["/p/test-p1", "/api/leads"])

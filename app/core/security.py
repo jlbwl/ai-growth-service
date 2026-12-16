@@ -8,7 +8,7 @@ from typing import Iterable, List, Optional
 
 
 def sign_lead_params(key: str, channel: str, campaign_id: str) -> str:
-    """对 ?ch=&cp= 做签名，防止渠道被改写（渠道错了整条 ROI 统计都错）。"""
+    """对 ?ch= 做签名，防止渠道被改写（渠道错了整条 ROI 统计都错）。"""
     if not key:
         return ""
     payload = f"{channel}|{campaign_id}".encode()

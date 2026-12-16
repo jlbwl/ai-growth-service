@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -22,6 +23,7 @@ from typing import Any, Dict, Optional
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.clock import now_cn
 from app.core.errors import AppError, UpstreamRejected, UpstreamUnavailable
 from app.core.logging import get_logger
 from app.core.phone import normalize_phone
@@ -54,11 +56,18 @@ class CreateLeadResult:
 
 
 def new_lead_id() -> str:
-    return f"lead_{int(datetime.utcnow().timestamp() * 1000)}_{uuid.uuid4().hex[:8]}"
+    # epoch 毫秒 + 随机后缀：ID 只承担唯一性，不含时区语义
+    return f"lead_{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}"
 
 
 def find_by_phone_hash(session: Session, phone_hash: str) -> Optional[Lead]:
     stmt = select(Lead).where(Lead.phone_hash == phone_hash).order_by(Lead.created_at.asc()).limit(1)
+    return session.execute(stmt).scalars().first()
+
+
+def find_by_request_id(session: Session, channel: str, request_id: str) -> Optional[Lead]:
+    """提交幂等键：同渠道 + 同 request_id 只应有一条线索。"""
+    stmt = select(Lead).where(Lead.channel == channel, Lead.request_id == request_id).limit(1)
     return session.execute(stmt).scalars().first()
 
 
@@ -109,15 +118,31 @@ def create_lead(
     顺序不可颠倒：本地要存的 `phoneHash` / `phoneTail` 只有 promo 能给。
     promo 失败就**整体失败**（抛 AppError，调用方返回 5xx/4xx），本地不写任何行——
     半条线索既不能去重也不能回流，只会让运营误以为留资成功。
+
+    两条幂等约定：
+    1. 同 (channel, request_id) 重复提交 → 直接返回首条，不新建、不再调 promo；
+    2. leadId 归属以 promo 为准：promo 已有同号记录时会回传它自己的 leadId，
+       本地若坚持用自己的新 id，两边就分叉了（revoke / events 回填都对不上）。
     """
     normalized = normalize_phone(phone)
     if not normalized.ok:
         return CreateLeadResult(lead=None, normalized_phone="", error_reason=normalized.reason)
 
     client = client or PromoClient()
-    now = datetime.utcnow()
-    lead_id = new_lead_id()
+    now = now_cn()
 
+    if request_id:
+        existing = find_by_request_id(session, channel, request_id)
+        if existing is not None:
+            logger.info(
+                "[lead] requestId 命中幂等 leadId=%s channel=%s requestId=%s",
+                existing.id,
+                channel,
+                request_id,
+            )
+            return CreateLeadResult(lead=existing, normalized_phone=normalized.value)
+
+    lead_id = new_lead_id()
     try:
         promo_data = client.upsert_lead(
             build_promo_payload(
@@ -147,30 +172,35 @@ def create_lead(
         raise UpstreamUnavailable()
 
     promo_tail = str(promo_data.get("phoneTail") or "")
-    # 首触判定按 promo 回传的哈希在本地比：哈希值来源是 promo，但"是否本系统首条"仍由本地判定
-    prior = find_by_phone_hash(session, promo_hash)
+    # 以 promo 回传的 leadId 为准（不同则说明 promo 命中了已有记录）
+    promo_lead_id = str(promo_data.get("leadId") or "")
+    if promo_lead_id and promo_lead_id != lead_id:
+        logger.info("[lead] 采用 promo 回传 leadId 本地=%s promo=%s", lead_id, promo_lead_id)
+        lead_id = promo_lead_id
 
-    lead = Lead(
-        id=lead_id,
-        phone_hash=promo_hash,
-        phone_tail=promo_tail,
-        channel=channel,
-        campaign_id=campaign_id,
-        consent_version=consent.version,
-        consent_text_hash=consent.text_hash,
-        consent_source=consent.source,
-        consent_at=now,
-        consent_ip=client_ip[:64],
-        consent_user_agent=user_agent[:512],
-        match_status=str(promo_data.get("matchStatus") or "unknown"),
-        lead_status=str(promo_data.get("leadStatus") or "pending"),
-        promo_user_id=promo_data.get("promoUserId") or None,
-        is_first_touch=prior is None,
-        promo_sync_status="synced",
-        promo_synced_at=now,
-        expire_at=now + timedelta(days=180),
-    )
-    session.add(lead)
+    lead = session.get(Lead, lead_id)
+    if lead is None:
+        # 首触判定按 promo 回传的哈希在本地比：哈希来自 promo，"是否本系统首条"仍由本地判定
+        prior = find_by_phone_hash(session, promo_hash)
+        lead = Lead(id=lead_id, is_first_touch=prior is None, consent_at=now, created_at=now)
+        session.add(lead)
+
+    lead.request_id = request_id or None
+    lead.phone_hash = promo_hash
+    lead.phone_tail = promo_tail
+    lead.channel = channel
+    lead.campaign_id = campaign_id
+    lead.consent_version = consent.version
+    lead.consent_text_hash = consent.text_hash
+    lead.consent_source = consent.source
+    lead.consent_ip = client_ip[:64]
+    lead.consent_user_agent = user_agent[:512]
+    lead.match_status = str(promo_data.get("matchStatus") or "unknown")
+    lead.lead_status = str(promo_data.get("leadStatus") or "pending")
+    lead.promo_user_id = promo_data.get("promoUserId") or None
+    lead.promo_sync_status = "synced"
+    lead.promo_synced_at = now
+    lead.expire_at = now + timedelta(days=180)
     session.commit()
 
     # 只记 ID 与状态：任何手机号/哈希明文都不进日志
@@ -207,14 +237,14 @@ def revoke_lead(session: Session, phone_hash: str, reason: str,
     if lead is None:
         return {"revoked": False, "reason": "not_found"}
 
-    lead.consent_revoked_at = datetime.utcnow()
+    lead.consent_revoked_at = now_cn()
     lead.lead_status = "revoked"
     lead.phone_hash = None
     lead.phone_tail = ""
     session.commit()
 
     try:
-        result = client.revoke_consent(phone_hash, reason, datetime.utcnow().isoformat() + "Z")
+        result = client.revoke_consent(phone_hash, reason, now_cn().isoformat() + "+08:00")
     except PromoError as exc:
         logger.warning("[leave] 撤回同步 promo 失败", {"status": exc.status_code, "code": exc.code})
         return {"revoked": True, "promoSynced": False}

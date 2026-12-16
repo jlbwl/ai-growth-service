@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import hashlib
 import uuid
-from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
@@ -20,6 +19,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.templating import Jinja2Templates
 from sqlalchemy.orm import Session
 
+from app.core.clock import now_cn
 from app.core.config import get_settings
 from app.core.errors import AppError, envelope
 from app.db.session import get_db
@@ -138,7 +138,7 @@ def submit_lead_json(
     result = create_lead(
         db,
         channel=str(payload.get("ch") or "other"),
-        campaign_id=str(payload.get("cp") or ""),
+        campaign_id=str(payload.get("campaignId") or ""),
         phone=str(payload.get("phone") or ""),
         consent=ConsentInput(version=CONSENT_VERSION, text_hash=CONSENT_TEXT_HASH, source="h5_form"),
         client=promo,
@@ -159,7 +159,7 @@ def submit_lead_json(
                 "matchStatus": result.lead.match_status,
                 "promoSynced": True,
                 "createdAt": result.lead.created_at.isoformat(),
-                "serverTime": datetime.utcnow().isoformat(),
+                "serverTime": now_cn().isoformat(),
             },
         )
     )
