@@ -2,7 +2,8 @@
 __pycache__/
 *.py[cod]
 *.egg-info/
-.venv/
+# .venv / .venv311 等所有虚拟环境目录（不同 Python 版本各一个）
+.venv*/
 venv/
 .pytest_cache/
 .mypy_cache/
