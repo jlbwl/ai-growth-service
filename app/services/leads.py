@@ -71,6 +71,15 @@ def find_by_request_id(session: Session, channel: str, request_id: str) -> Optio
     return session.execute(stmt).scalars().first()
 
 
+def _iso_cn(moment: datetime) -> str:
+    """东八区 naive → 带 +08:00 的 ISO 8601。
+
+    不能按 UTC 拼接 `Z`：我们的时间是东八区墙钟，标成 `Z` 会让 promo 再 +8 小时
+    （实测 promo 的 consentAt 变成次日 00:38，比实际快 8 小时）。
+    """
+    return moment.isoformat() + "+08:00"
+
+
 def build_promo_payload(
     *,
     lead_id: str,
@@ -95,9 +104,9 @@ def build_promo_payload(
             "version": consent.version,
             "textHash": consent.text_hash,
             "source": consent.source,
-            "acceptedAt": occurred_at.isoformat() + "Z",
+            "acceptedAt": _iso_cn(occurred_at),
         },
-        "occurredAt": occurred_at.isoformat() + "Z",
+        "occurredAt": _iso_cn(occurred_at),
     }
 
 

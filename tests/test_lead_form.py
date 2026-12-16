@@ -239,6 +239,22 @@ def test_persisted_times_are_cn_not_utc(client, fake_promo, db_session) -> None:
     assert abs((lead.created_at - utc_now).total_seconds()) > 7 * 3600, "落库时间仍是 UTC"
 
 
+def test_promo_payload_times_carry_cn_offset(client, fake_promo) -> None:
+    """发给 promo 的时间必须带 +08:00：拼成 Z 会让 promo 再 +8 小时（实测快 8 小时）。"""
+    from datetime import datetime, timedelta
+
+    client.post("/p/test-p1", data={"phone": "13800138000", "ch": "douyin", "agree": "1", "requestId": "o1"})
+    payload = fake_promo.calls[0]
+
+    for value in (payload["consent"]["acceptedAt"], payload["occurredAt"]):
+        assert value.endswith("+08:00"), value
+        parsed = datetime.fromisoformat(value)
+        assert parsed.utcoffset() == timedelta(hours=8)
+        # 换算成 UTC 后应与真实当前时刻接近（不是把东八区墙钟当 UTC）
+        utc = parsed.astimezone(tz=None).replace(tzinfo=None)
+        assert abs((datetime.now() - utc).total_seconds()) < 120
+
+
 def test_json_endpoint_uses_campaign_id_not_cp(client, fake_promo, db_session) -> None:
     """campaignId 只认 campaignId 字段，cp 参数已废弃。"""
     from app.db.models import Lead
