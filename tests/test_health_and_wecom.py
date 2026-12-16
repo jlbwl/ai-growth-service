@@ -32,3 +32,23 @@ def test_wecom_callback_returns_503_when_not_configured(client) -> None:
 
 def test_wecom_unsupported_mode_also_503(client) -> None:
     assert client.get("/wecom/callback/unknown").status_code == 503
+
+
+def test_root_path_comes_from_settings(monkeypatch) -> None:
+    """ROOT_PATH 必须真的传给 FastAPI；Nginx 剥前缀，应用内部仍是 /health。"""
+    from app.core.config import get_settings
+    from app.main import create_app
+
+    monkeypatch.setenv("ROOT_PATH", "/growth-api")
+    get_settings.cache_clear()
+    try:
+        assert create_app().root_path == "/growth-api"
+    finally:
+        monkeypatch.delenv("ROOT_PATH", raising=False)
+        get_settings.cache_clear()
+
+
+def test_root_path_defaults_to_empty() -> None:
+    from app.core.config import get_settings
+
+    assert get_settings().root_path == ""

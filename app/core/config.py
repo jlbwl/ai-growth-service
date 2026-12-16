@@ -36,6 +36,8 @@ class Settings(BaseSettings):
 
     lead_param_signing_key: str = Field("", alias="LEAD_PARAM_SIGNING_KEY")
     public_base_path: str = Field("", alias="PUBLIC_BASE_PATH")
+    # 反代前缀：Nginx 用 proxy_pass 带尾斜杠已剥掉该前缀，这里只用于生成绝对 URL
+    root_path: str = Field("", alias="ROOT_PATH")
 
     @property
     def internal_keys(self) -> Dict[str, str]:
