@@ -196,7 +196,7 @@ def answer_question(
     handoff = False
     kb_ids: List[str] = []
     top_score = 0.0
-    model_name = (getattr(model, "name", "") or settings.llm_model) if mode == "live" else ""
+    model_name = ""
 
     # ---- 第 1 层：输入规则 ----
     verdict = ai_guard.scan_input(text)
@@ -229,6 +229,8 @@ def answer_question(
             allowed = ai_guard.allowed_numbers(
                 [f"{hit.entry.title}{hit.entry.body}" for hit in hits]
             )
+            # 只有真正发起模型调用才记录模型名：拦截/兜底的行 model 为空，便于统计"实际调用量"
+            model_name = getattr(model, "name", "") or settings.llm_model
             try:
                 raw_answer = model.complete(SYSTEM_PROMPT, build_user_prompt(text, entries))
             except LLMError as exc:

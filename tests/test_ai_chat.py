@@ -84,6 +84,8 @@ def test_input_blocked_never_calls_model(client, db_session, live_llm) -> None:
     trace = _traces(db_session)[0]
     assert trace.guard_stage == "input_blocked"
     assert trace.blocked_reason == "input:commission"
+    # 没调模型就必须没有模型名：这是"越界问题不进模型"的直接证据
+    assert trace.model == ""
 
 
 def test_live_mode_answers_with_kb_trace(client, db_session, live_llm) -> None:
@@ -110,6 +112,7 @@ def test_live_mode_answers_with_kb_trace(client, db_session, live_llm) -> None:
     assert trace.mode == "live"
     assert trace.kb_ids == ["kb-submit-01"]
     assert trace.latency_ms >= 0
+    assert trace.model == "stub-qwen"
 
 
 def test_output_validation_replaces_malicious_answer(client, db_session, live_llm) -> None:
