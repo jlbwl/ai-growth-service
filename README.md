@@ -32,9 +32,14 @@
 
 ## 本地启动
 
+**必须先有 Python ≥ 3.11**（`fastapi==0.168.1` / `starlette==1.10.0` 在 3.9、3.10 上装不上）。
+版本已按生产 venv 的 `pip freeze` 钉死，见 `requirements.txt`。
+
 ```bash
-python3 -m venv .venv && source .venv/bin/activate
-pip install -e ".[dev]"
+python3.11 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt      # 全部传递依赖锁定，与线上逐字节一致
+pip install -e . --no-deps           # 只装本仓库自身
+pip install pytest==8.4.2 ruff==0.17.7 mypy==1.19.1   # dev 工具，同样钉死
 
 cp .env.example .env          # 填 PROMO_INTERNAL_KEYS（与 promo 一致）等；不需要手机号哈希密钥
 alembic upgrade head          # 建表（默认 sqlite，生产改 GROWTH_DB_URL）
@@ -48,10 +53,14 @@ curl -s localhost:3100/health | python -m json.tool
 ## 测试与检查
 
 ```bash
-pytest -q
+pytest -q           # 必须在 Python ≥3.11 环境运行
 ruff check .
-mypy app            # 可选，类型基线较宽松
+mypy app
 ```
+
+版本升级流程：**先在生产 venv 跑 `pip freeze` 取基准 → 同步改 `pyproject.toml` 与
+`requirements.txt`（两处版本必须一致）→ 再升级本地环境**。只改一处会出现
+"本地测试绿、线上 500"（曾因 starlette 1.x 的 `TemplateResponse` 签名变更整页 500）。
 
 ## 目录
 

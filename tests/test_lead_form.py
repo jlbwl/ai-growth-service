@@ -299,3 +299,31 @@ def test_plain_phone_is_never_logged_on_failure(client, caplog) -> None:
 
     assert "[lead] promo 调用失败" in caplog.text
     assert "13800138000" not in caplog.text
+
+
+def test_template_response_uses_new_positional_signature(client, fake_promo, monkeypatch) -> None:
+    """防回归：Starlette 1.x 只认 (request, name, context)。
+
+    旧写法 TemplateResponse("lead_form.html", {...}) 在 1.x 下会把 context 当成模板名，
+    运行期报 TypeError: unhashable type: 'dict'（线上曾整页 500，且本地 0.46 测不出来）。
+    """
+    from starlette.requests import Request
+
+    import app.api.leads as leads_api
+
+    captured: Dict[str, Any] = {}
+    real = leads_api.templates.TemplateResponse
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        captured["args"] = args
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(leads_api.templates, "TemplateResponse", spy)
+    assert client.get("/p/test-p1?ch=douyin").status_code == 200
+
+    args = captured["args"]
+    assert not isinstance(args[0], str), "第一个参数必须是 Request，不能是模板名字符串"
+    assert isinstance(args[0], Request)
+    assert args[1] == "lead_form.html"
+    assert isinstance(args[2], dict)
+    assert args[2]["campaign_id"] == "test-p1"

@@ -1,0 +1,42 @@
+# 生产依赖完整锁定（含传递依赖）
+#
+# 唯一来源：生产 venv 的 `pip freeze`（2026-12-16，Python 3.11.13，见部署 release
+# 20261216_145647_152d27d）。目的：服务器与本地装同一套版本，避免"本地绿、线上 500"。
+#
+#   服务器：pip install -r requirements.txt && pip install -e . --no-deps
+#   本地  ：pip install -r requirements.txt && pip install -e . --no-deps
+#           && pip install pytest==8.4.2 ruff==0.17.7 mypy==1.19.1
+#
+# 硬约束：fastapi>=0.162、starlette>=1.0 均要求 Python >= 3.11，3.9/3.10 装不上。
+alembic==1.20.1
+annotated-doc==0.0.7
+annotated-types==0.8.0
+anyio==4.16.0
+certifi==2026.11.20
+click==8.5.1
+fastapi==0.168.1
+greenlet==3.5.6
+h11==0.16.0
+httpcore==1.0.9
+httptools==0.9.0
+httpx==0.29.0
+idna==3.22
+Jinja2==3.1.6
+Mako==1.4.3
+MarkupSafe==3.0.4
+opentelemetry-api==1.46.1
+pydantic==2.14.4
+pydantic-settings==2.16.4
+pydantic_core==2.50.5
+PyMySQL==1.2.4
+python-dotenv==1.2.4
+python-multipart==0.0.34
+PyYAML==6.0.5
+SQLAlchemy==2.0.59
+starlette==1.10.0
+typing-inspection==0.4.5
+typing_extensions==4.16.0
+uvicorn==0.57.0
+uvloop==0.24.0
+watchfiles==1.3.0
+websockets==17.4
