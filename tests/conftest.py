@@ -50,11 +50,11 @@ def _prepare_db() -> Generator[None, None, None]:
 
 @pytest.fixture(autouse=True)
 def _clean_tables(_prepare_db: None) -> Generator[None, None, None]:
-    from app.db.models import Conversation, Lead, Message, OutboxEvent, PullCursor
+    from app.db.models import Conversation, InboundEvent, Lead, Message, OutboxEvent, PullCursor
 
     session = dbs.get_session_factory()()
     try:
-        for model in (Message, Conversation, Lead, OutboxEvent, PullCursor):
+        for model in (Message, Conversation, Lead, OutboxEvent, PullCursor, InboundEvent):
             session.query(model).delete()
         session.commit()
     finally:

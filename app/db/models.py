@@ -112,6 +112,10 @@ class Lead(Base):
     promo_sync_error: Mapped[str] = mapped_column(String(255), nullable=False, default="")
     promo_synced_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
 
+    # 由 promo 事件回填：留资之后是否注册 / 是否首次审核通过（转化漏斗的右侧）
+    registered_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    first_approved_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+
     expire_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow, onupdate=utcnow)
@@ -145,3 +149,22 @@ class PullCursor(Base):
     cursor: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     upper_bound: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     updated_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow, onupdate=utcnow)
+
+
+class InboundEvent(Base):
+    """从 promo 拉来的事件原始事实（只增不改），用于线索回填与重放。
+
+    主键是 promo 的 `event_outbox.seq`：天然递增且全局唯一，
+    重复拉取同一 seq 直接跳过，所以 `cursor=0` 重放是安全的。
+    """
+
+    __tablename__ = "inbound_events"
+
+    promo_seq: Mapped[int] = mapped_column(
+        BigInteger().with_variant(Integer, "sqlite"), primary_key=True, autoincrement=False
+    )
+    event_id: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    event_type: Mapped[str] = mapped_column(String(48), nullable=False, index=True)
+    occurred_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    payload: Mapped[Optional[Any]] = mapped_column(JSON, nullable=True)
+    received_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow)
