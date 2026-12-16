@@ -29,9 +29,9 @@ def create_app() -> FastAPI:
     app = FastAPI(
         title="AI 智能获客引流系统",
         version="0.1.0",
-        # Nginx 用 proxy_pass 带尾斜杠剥掉了 /growth-api 前缀，应用内部路径仍是 /health；
-        # root_path 只影响生成的绝对 URL（docs/重定向），不影响路由匹配。
-        root_path=settings.root_path,
+        # root_path 不在这里传：Nginx 已用 proxy_pass 剥掉 /growth-api 前缀，
+        # 反代前缀由 ASGI 服务器处理（systemd 的 --root-path ${ROOT_PATH}）。
+        # 实测 FastAPI(root_path=...) 在 starlette 1.x 下会让 app.mount 的子路由 404。
         docs_url=None if settings.app_env == "prod" else "/docs",
         openapi_url=None if settings.app_env == "prod" else "/openapi.json",
     )

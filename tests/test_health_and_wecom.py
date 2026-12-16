@@ -35,14 +35,19 @@ def test_wecom_unsupported_mode_also_503(client) -> None:
 
 
 def test_root_path_comes_from_settings(monkeypatch) -> None:
-    """ROOT_PATH 必须真的传给 FastAPI；Nginx 剥前缀，应用内部仍是 /health。"""
+    """ROOT_PATH 由 Settings 读取，交给 ASGI 服务器（--root-path）而不是 FastAPI。
+
+    实测 FastAPI(root_path=...) 在 starlette 1.x 下会把 app.mount 的子路由打成 404，
+    所以这里只断言配置被正确读到，部署侧由 systemd 的 `--root-path ${ROOT_PATH}` 生效。
+    """
     from app.core.config import get_settings
     from app.main import create_app
 
     monkeypatch.setenv("ROOT_PATH", "/growth-api")
     get_settings.cache_clear()
     try:
-        assert create_app().root_path == "/growth-api"
+        assert get_settings().root_path == "/growth-api"
+        assert create_app().root_path == ""
     finally:
         monkeypatch.delenv("ROOT_PATH", raising=False)
         get_settings.cache_clear()
