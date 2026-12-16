@@ -48,10 +48,12 @@ def get_promo_client() -> PromoClient:
 
 def _render(request: Request, campaign_id: str, channel: str, *, error: str = "", success: bool = False,
             request_id: str = "", status_code: int = 200) -> HTMLResponse:
+    # 必须用 (request, name, context) 新签名：Starlette 1.x 已移除旧的 (name, context) 形式，
+    # 传旧签名时第一个参数被当成 request、context 被当成模板名，运行期报 unhashable type: 'dict'
     return templates.TemplateResponse(
+        request,
         "lead_form.html",
         {
-            "request": request,
             "base_path": get_settings().public_base_path,
             "campaign_id": campaign_id,
             "channel": channel,
