@@ -1,8 +1,13 @@
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import json
 import logging
-from typing import Any, Dict
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from typing import Any, Dict, Generator, Tuple
 
 import pytest
 
@@ -16,15 +21,10 @@ class FakePromo:
 
     def __init__(self) -> None:
         self.calls: list[Dict[str, Any]] = []
-        self.fail = False
         self.hash_by_phone: Dict[str, str] = {}
 
     def upsert_lead(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         self.calls.append(payload)
-        if self.fail:
-            from app.services.promo_client import PromoError
-
-            raise PromoError("promo down", status_code=503)
         phone = str(payload["phone"])
         digest = self.hash_by_phone.setdefault(phone, hashlib.sha256(phone.encode()).hexdigest())
         return {
@@ -41,8 +41,42 @@ class FakePromo:
         return {"revoked": True}
 
 
+class _PromoStub(BaseHTTPRequestHandler):
+    """最小 promo 桩：可控状态码与响应延迟（用来造 500 与超时）。"""
+
+    status = 500
+    delay = 0.0
+
+    def do_POST(self) -> None:  # noqa: N802  BaseHTTPRequestHandler 的约定命名
+        length = int(self.headers.get("Content-Length") or 0)
+        if length:
+            self.rfile.read(length)
+        if type(self).delay:
+            time.sleep(type(self).delay)
+        body = json.dumps({"code": 6500, "message": "stub down", "data": None}).encode()
+        try:
+            self.send_response(type(self).status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            # 客户端已超时断开，桩继续活着不影响断言
+            pass
+
+    def log_message(self, *args: Any) -> None:
+        pass
+
+
+def _start_stub(status: int, delay: float) -> Tuple[str, HTTPServer]:
+    stub = type("_Stub", (_PromoStub,), {"status": status, "delay": delay})
+    server = HTTPServer(("127.0.0.1", 0), stub)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return f"http://127.0.0.1:{server.server_port}", server
+
+
 @pytest.fixture()
-def fake_promo():
+def fake_promo() -> Generator[FakePromo, None, None]:
     from app.api.leads import get_promo_client
     from app.main import app
 
@@ -52,6 +86,27 @@ def fake_promo():
         yield fake
     finally:
         app.dependency_overrides.pop(get_promo_client, None)
+
+
+@contextlib.contextmanager
+def _use_client(client_obj: Any) -> Generator[None, None, None]:
+    """把真实 PromoClient 注入到路由（验证真实的错误分类路径，而不是假异常）。"""
+    from app.api.leads import get_promo_client
+    from app.main import app
+
+    app.dependency_overrides[get_promo_client] = lambda: client_obj
+    try:
+        yield
+    finally:
+        app.dependency_overrides.pop(get_promo_client, None)
+
+
+def _real_client(base_url: str, timeout_ms: int = 300) -> Any:
+    from app.services.promo_client import PromoClient
+
+    # max_retries=0：快速失败场景下不必真的等退避，但错误分类逻辑完全一样
+    return PromoClient(base_url=base_url, keys={"t-2026a": "secret-a"}, key_id="t-2026a",
+                       timeout_ms=timeout_ms, max_retries=0)
 
 
 def test_get_form_renders(client, fake_promo) -> None:
@@ -122,20 +177,72 @@ def test_variant_phone_gets_same_promo_hash(client, fake_promo, db_session) -> N
     assert leads[1].is_first_touch is False
 
 
-def test_promo_failure_does_not_lose_lead(client, fake_promo, db_session) -> None:
+@pytest.mark.parametrize("path", ["/p/test-p1", "/api/leads"])
+def test_promo_timeout_fails_fast_without_persisting(client, db_session, path) -> None:
+    """promo 超时：不落半条线索，统一 503 + 系统繁忙。"""
+    base_url, server = _start_stub(status=200, delay=1.0)
+    try:
+        with _use_client(_real_client(base_url, timeout_ms=150)):
+            if path == "/api/leads":
+                resp = client.post(
+                    path, json={"phone": "13800138000", "ch": "douyin", "agree": True}
+                )
+                assert resp.json()["code"] == 6504
+            else:
+                resp = client.post(
+                    path, data={"phone": "13800138000", "ch": "douyin", "agree": "1"}
+                )
+                assert "系统繁忙，请稍后重试" in resp.text
+            assert resp.status_code == 503
+    finally:
+        server.shutdown()
+        server.server_close()
+    _assert_nothing_persisted(db_session)
+
+
+def test_promo_500_fails_fast_without_persisting(client, db_session) -> None:
+    """promo 500：不落库，503 + 系统繁忙（不把上游状态码抛给用户）。"""
+    base_url, server = _start_stub(status=500, delay=0)
+    try:
+        with _use_client(_real_client(base_url)):
+            resp = client.post("/p/test-p1", data={"phone": "13800138000", "ch": "douyin", "agree": "1"})
+            assert resp.status_code == 503
+            assert "系统繁忙，请稍后重试" in resp.text
+            assert "500" not in resp.text
+    finally:
+        server.shutdown()
+        server.server_close()
+    _assert_nothing_persisted(db_session)
+
+
+def test_promo_connection_refused_fails_fast_without_persisting(client, db_session) -> None:
+    """promo 连不上（端口无人监听）：不落库，503 + 系统繁忙。"""
+    with _use_client(_real_client("http://127.0.0.1:1", timeout_ms=200)):
+        resp = client.post("/p/test-p1", data={"phone": "13800138000", "ch": "douyin", "agree": "1"})
+        assert resp.status_code == 503
+        assert "系统繁忙，请稍后重试" in resp.text
+    _assert_nothing_persisted(db_session)
+
+
+def test_promo_business_rejection_is_shown_to_user(client, db_session) -> None:
+    """promo 明确拒绝（4xx 业务码）时回显它的原因，仍不落库。"""
+    from app.services.promo_client import PromoError
+
+    class RejectingPromo:
+        def upsert_lead(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+            raise PromoError("手机号不可用（masked）", status_code=400, code=2004)
+
+    with _use_client(RejectingPromo()):
+        resp = client.post("/p/test-p1", data={"phone": "13800138000", "ch": "douyin", "agree": "1"})
+        assert resp.status_code == 400
+        assert "手机号不可用" in resp.text
+    _assert_nothing_persisted(db_session)
+
+
+def _assert_nothing_persisted(db_session: Any) -> None:
     from app.db.models import Lead
 
-    fake_promo.fail = True
-    resp = client.post("/p/test-p1", data={"phone": "13900139000", "ch": "x", "agree": "1", "requestId": "c"})
-    assert resp.status_code == 200
-    assert "提交成功" in resp.text
-
-    lead = db_session.query(Lead).one()
-    assert lead.promo_sync_status == "failed"
-    assert lead.promo_sync_error
-    # 拿不到 promo 哈希时不编造：phone_hash 为 NULL，绝不退回本地算
-    assert lead.phone_hash is None
-    assert lead.phone_tail == ""
+    assert db_session.query(Lead).count() == 0
 
 
 def test_invalid_phone_returns_form_error(client, fake_promo, db_session) -> None:
@@ -176,3 +283,19 @@ def test_plain_phone_is_never_logged(client, fake_promo, caplog) -> None:
     assert "[lead] 已落库" in caplog.text
     assert "13800138000" not in caplog.text
     assert "138****8000" not in caplog.text
+
+
+def test_plain_phone_is_never_logged_on_failure(client, caplog) -> None:
+    """失败路径同样不许把明文写进日志。"""
+    from app.services.promo_client import PromoError
+
+    class TimeoutPromo:
+        def upsert_lead(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+            raise PromoError("请求 promo 失败：ReadTimeout", retryable=True)
+
+    caplog.set_level(logging.INFO)
+    with _use_client(TimeoutPromo()):
+        client.post("/p/test-p1", data={"phone": "13800138000", "ch": "douyin", "agree": "1"})
+
+    assert "[lead] promo 调用失败" in caplog.text
+    assert "13800138000" not in caplog.text

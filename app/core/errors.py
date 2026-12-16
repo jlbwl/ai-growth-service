@@ -27,6 +27,24 @@ class FeatureDisabledError(AppError):
         super().__init__(message, 6005, 503)
 
 
+# 上游（promo）不可用时的统一对外文案：不暴露内部细节，但让用户知道"待会儿再试"。
+UPSTREAM_BUSY_MESSAGE = "系统繁忙，请稍后重试"
+
+
+class UpstreamUnavailable(AppError):
+    """promo 不可用（网络/超时/5xx/限流重试用尽/契约不兼容）。"""
+
+    def __init__(self, message: str = UPSTREAM_BUSY_MESSAGE) -> None:
+        super().__init__(message, 6504, 503)
+
+
+class UpstreamRejected(AppError):
+    """promo 明确拒绝本次请求（4xx 业务错误）。"""
+
+    def __init__(self, message: str, code: int = 6504) -> None:
+        super().__init__(message, code, 400)
+
+
 def envelope(code: int = 0, message: str = "ok", data: Any = None) -> Dict[str, Any]:
     import time
 

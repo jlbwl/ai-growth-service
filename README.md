@@ -27,6 +27,7 @@
 - 本系统**不存明文手机号**，只存 promo 回传的 `phoneHash` 与后四位；明文只在内存里活到调用 promo 为止，不落库、不进日志。
 - 本系统**不持有 `PHONE_HASH_KEY`、不做本地哈希**：哈希由 promo 用它的 `INTERNAL_PHONE_HASH_KEY` 计算并随 `POST /internal/v1/leads` 响应回传。这把 key 只存在 promo 一侧。
 - 手机号规范化必须与 promo 的 `normalizePhone` 逐条一致（见 `tests/test_phone.py` 的 28 条用例）；本地只在调 promo 前做一次校验，落库值一律以 promo 返回为准。
+- **快速失败**：promo 不可用（网络/超时/5xx/限流）时不落半条线索，留资接口返回 503 + `6504`「系统繁忙，请稍后重试」；promo 明确拒绝的 4xx（如手机号不可用）按 400 回显它的原因。没有哈希的线索既不能去重也不能回流，存下来只会让运营误判。
 - 企微未认证前：回调路由就位但返回 503，主动触达一律 `feature_disabled`。
 
 ## 本地启动

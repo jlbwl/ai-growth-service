@@ -4,8 +4,11 @@
 - **本系统不计算手机号哈希、不持有 PHONE_HASH_KEY**：哈希由 promo 用它的
   `INTERNAL_PHONE_HASH_KEY` 算好，随 `internal/v1/leads` 响应回传；本地只存返回值；
 - 明文手机号只在内存里活到调用 promo 为止，**不落库、不进日志**；
-- 同步失败不丢线索：promo_sync_status 置 failed + 错误摘要（此时没有 promo 哈希，
-  phone_hash 为 NULL，后续对账靠 leadId 与 promo 侧记录比对）；
+- **快速失败**：promo 不可用时**不落半条线索**（不写 phone_hash=NULL 的记录），
+  直接抛错让接口返回 503。理由：一条没有哈希、也无法重试的线索是"假数据"，
+  既不能去重也不能回流，还会让运营误以为已经收到留资；
+- 错误分级：网络/超时/5xx/限流 → 统一 503 + "系统繁忙"；promo 的 4xx 业务拒绝 →
+  回显它的原因（那是用户能理解并修正的，如手机号不可用）；
 - 不写 promo 的库，只调它的 internal 接口。
 """
 
@@ -19,6 +22,7 @@ from typing import Any, Dict, Optional
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.errors import AppError, UpstreamRejected, UpstreamUnavailable
 from app.core.logging import get_logger
 from app.core.phone import normalize_phone
 from app.db.models import Lead
@@ -27,6 +31,10 @@ from app.services.promo_client import PromoClient, PromoError
 logger = get_logger(__name__)
 
 CONSENT_SOURCES = ("h5_form", "wecom_session", "manual_import", "other")
+
+# 这些 4xx 的原因对用户可解释（输入问题），可以原样回显；
+# 401/403/404/405 属于双方配置或契约问题，回显只会暴露内部状态，一律按不可用处理。
+_REPLAYABLE_STATUS = (400, 409, 422)
 
 
 @dataclass
@@ -38,10 +46,11 @@ class ConsentInput:
 
 @dataclass
 class CreateLeadResult:
+    """lead 为 None 表示手机号本身不合法（校验未过，未调用 promo）。"""
+
     lead: Optional[Lead]
     normalized_phone: str
     error_reason: str = ""
-    synced: bool = False
 
 
 def new_lead_id() -> str:
@@ -98,7 +107,8 @@ def create_lead(
     """校验 → 调 promo（promo 算哈希并落 lead_source）→ 用返回值落本地 leads。
 
     顺序不可颠倒：本地要存的 `phoneHash` / `phoneTail` 只有 promo 能给。
-    因此 promo 不可用时会先落一条"无哈希"的失败记录，保证线索本身不丢。
+    promo 失败就**整体失败**（抛 AppError，调用方返回 5xx/4xx），本地不写任何行——
+    半条线索既不能去重也不能回流，只会让运营误以为留资成功。
     """
     normalized = normalize_phone(phone)
     if not normalized.ok:
@@ -108,9 +118,6 @@ def create_lead(
     now = datetime.utcnow()
     lead_id = new_lead_id()
 
-    promo_data: Dict[str, Any] = {}
-    sync_status = "synced"
-    sync_error = ""
     try:
         promo_data = client.upsert_lead(
             build_promo_payload(
@@ -122,18 +129,26 @@ def create_lead(
                 occurred_at=now,
             )
         )
-        if not promo_data.get("phoneHash"):
-            # 契约要求必返；缺字段说明对端不兼容，按失败处理而不是存一条无哈希的"假成功"
-            sync_status = "failed"
-            sync_error = "promo 响应缺少 phoneHash"
     except PromoError as exc:
-        sync_status = "failed"
-        sync_error = str(exc)[:255]
+        logger.warning(
+            "[lead] promo 调用失败 leadId=%s status=%s code=%s retryable=%s reason=%s",
+            lead_id,
+            exc.status_code,
+            exc.code,
+            exc.retryable,
+            str(exc),
+        )
+        raise translate_promo_error(exc) from None
 
     promo_hash = str(promo_data.get("phoneHash") or "") or None
+    if not promo_hash:
+        # 契约要求必返 phoneHash；缺字段说明对端不兼容，属于内部故障，不回显给用户
+        logger.error("[lead] promo 响应缺少 phoneHash leadId=%s", lead_id)
+        raise UpstreamUnavailable()
+
     promo_tail = str(promo_data.get("phoneTail") or "")
     # 首触判定按 promo 回传的哈希在本地比：哈希值来源是 promo，但"是否本系统首条"仍由本地判定
-    prior = find_by_phone_hash(session, promo_hash) if promo_hash else None
+    prior = find_by_phone_hash(session, promo_hash)
 
     lead = Lead(
         id=lead_id,
@@ -150,10 +165,9 @@ def create_lead(
         match_status=str(promo_data.get("matchStatus") or "unknown"),
         lead_status=str(promo_data.get("leadStatus") or "pending"),
         promo_user_id=promo_data.get("promoUserId") or None,
-        is_first_touch=(prior is None) if promo_hash else False,
-        promo_sync_status=sync_status,
-        promo_sync_error=sync_error,
-        promo_synced_at=now if sync_status == "synced" else None,
+        is_first_touch=prior is None,
+        promo_sync_status="synced",
+        promo_synced_at=now,
         expire_at=now + timedelta(days=180),
     )
     session.add(lead)
@@ -161,18 +175,28 @@ def create_lead(
 
     # 只记 ID 与状态：任何手机号/哈希明文都不进日志
     logger.info(
-        "[lead] 已落库 leadId=%s channel=%s sync=%s firstTouch=%s requestId=%s",
+        "[lead] 已落库 leadId=%s channel=%s firstTouch=%s requestId=%s",
         lead.id,
         channel,
-        sync_status,
         lead.is_first_touch,
         request_id,
     )
-    if sync_status == "failed":
-        logger.warning("[lead] promo 同步失败 leadId=%s reason=%s", lead.id, sync_error)
-    return CreateLeadResult(
-        lead=lead, normalized_phone=normalized.value, synced=sync_status == "synced"
-    )
+    return CreateLeadResult(lead=lead, normalized_phone=normalized.value)
+
+
+def translate_promo_error(exc: PromoError) -> AppError:
+    """把 promo 的失败翻译成对外的两种错误。
+
+    - 网络/超时/5xx/限流/内部配置缺失 → `UpstreamUnavailable`（503 + "系统繁忙"），
+      细节只进日志，避免把"我们连不上 promo"或密钥问题暴露给填表用户；
+    - promo 明确拒绝的 4xx（400/409/422）→ `UpstreamRejected`（400 + 原因为 promo 的 message），
+      这类通常是输入问题（如手机号不可用），回显才有意义。
+    """
+    if exc.retryable or exc.status_code == 0 or exc.status_code >= 500:
+        return UpstreamUnavailable()
+    if exc.status_code in _REPLAYABLE_STATUS:
+        return UpstreamRejected(str(exc) or "请求未被接受", exc.code or 6504)
+    return UpstreamUnavailable()
 
 
 def revoke_lead(session: Session, phone_hash: str, reason: str,

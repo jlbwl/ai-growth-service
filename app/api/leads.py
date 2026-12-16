@@ -3,7 +3,8 @@
 路径 `/p/{campaign_id}?ch=douyin&sig=...`：
 - 同意勾选默认不勾，不勾则提交按钮禁用（前端）且后端强制校验（后端，前端可被绕过）；
 - 提交后：调 promo `internal/leads`（由 promo 算 phoneHash）→ 用回传值写本地 leads；
-  promo 不可用时仍然落库（无哈希），由 promo_sync_status=failed 标记，不把错误暴露给用户。
+- **快速失败**：promo 不可用时不落半条线索，页面 503 + "系统繁忙，请稍后重试"；
+  promo 明确拒绝的 4xx（如手机号不可用）则回显它的原因（400）。
 """
 
 from __future__ import annotations
@@ -20,7 +21,7 @@ from fastapi.templating import Jinja2Templates
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
-from app.core.errors import envelope
+from app.core.errors import AppError, envelope
 from app.db.session import get_db
 from app.services.leads import ConsentInput, create_lead
 from app.services.promo_client import PromoClient
@@ -46,7 +47,7 @@ def get_promo_client() -> PromoClient:
 
 
 def _render(request: Request, campaign_id: str, channel: str, *, error: str = "", success: bool = False,
-            request_id: str = "") -> HTMLResponse:
+            request_id: str = "", status_code: int = 200) -> HTMLResponse:
     return templates.TemplateResponse(
         "lead_form.html",
         {
@@ -60,6 +61,7 @@ def _render(request: Request, campaign_id: str, channel: str, *, error: str = ""
             "error": error,
             "success": success,
         },
+        status_code=status_code,
     )
 
 
@@ -86,17 +88,28 @@ def submit_lead(
         # 同意只来自勾选框：后端强制校验，前端 disabled 只是提示
         return _render(request, campaign_id, channel, error="请先勾选同意后再提交", request_id=requestId)
 
-    result = create_lead(
-        db,
-        channel=channel,
-        campaign_id=campaign_id,
-        phone=phone,
-        consent=ConsentInput(version=CONSENT_VERSION, text_hash=CONSENT_TEXT_HASH, source="h5_form"),
-        client=promo,
-        request_id=requestId,
-        client_ip=request.client.host if request.client else "",
-        user_agent=request.headers.get("user-agent", ""),
-    )
+    try:
+        result = create_lead(
+            db,
+            channel=channel,
+            campaign_id=campaign_id,
+            phone=phone,
+            consent=ConsentInput(version=CONSENT_VERSION, text_hash=CONSENT_TEXT_HASH, source="h5_form"),
+            client=promo,
+            request_id=requestId,
+            client_ip=request.client.host if request.client else "",
+            user_agent=request.headers.get("user-agent", ""),
+        )
+    except AppError as exc:
+        # 页面要能直接看到这句提示，所以这里不用全局 JSON 信封兜底
+        return _render(
+            request,
+            campaign_id,
+            channel,
+            error=exc.message,
+            request_id=requestId,
+            status_code=exc.status_code,
+        )
     if result.lead is None or not result.normalized_phone:
         return _render(
             request, campaign_id, channel, error="手机号格式不正确，请检查后重试", request_id=requestId
@@ -112,7 +125,10 @@ def submit_lead_json(
     db: Session = Depends(get_db),
     promo: PromoClient = Depends(get_promo_client),
 ) -> JSONResponse:
-    """给未来 H5/小程序用的 JSON 入口，字段与表单一致。"""
+    """给未来 H5/小程序用的 JSON 入口，字段与表单一致。
+
+    promo 不可用时由全局 AppError 处理器返回 503 + 信封（code 6504），本地不落库。
+    """
     agree = payload.get("agree")
     if agree is not True:
         return JSONResponse(envelope(6006, "请先勾选同意", None), status_code=400)
@@ -139,7 +155,7 @@ def submit_lead_json(
                 "leadId": result.lead.id,
                 "leadStatus": result.lead.lead_status,
                 "matchStatus": result.lead.match_status,
-                "promoSynced": result.synced,
+                "promoSynced": True,
                 "createdAt": result.lead.created_at.isoformat(),
                 "serverTime": datetime.utcnow().isoformat(),
             },
