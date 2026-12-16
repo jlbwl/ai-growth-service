@@ -20,6 +20,8 @@
       <form method="post" action="" id="leadForm">
         <input type="hidden" name="requestId" value="{{ request_id }}" />
         <input type="hidden" name="ch" value="{{ channel }}" />
+        <input type="hidden" name="sig" value="{{ sig }}" />
+        <input type="hidden" name="exp" value="{{ exp }}" />
         <label class="field">
           <span>手机号</span>
           <input type="tel" name="phone" inputmode="numeric" autocomplete="tel"

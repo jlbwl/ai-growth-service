@@ -22,6 +22,15 @@ from sqlalchemy.orm import Session
 from app.core.clock import now_cn
 from app.core.config import get_settings
 from app.core.errors import AppError, envelope
+from app.core.logging import get_logger
+from app.core.signing import (
+    MODE_ENFORCE,
+    MODE_WARN,
+    STATUS_INVALID,
+    STATUS_MISSING,
+    UNKNOWN_CHANNEL,
+    resolve_sign,
+)
 from app.db.session import get_db
 from app.services.leads import ConsentInput, create_lead
 from app.services.promo_client import PromoClient
@@ -41,13 +50,44 @@ CONSENT_TEXT_HASH = hashlib.sha256(CONSENT_TEXT.encode("utf-8")).hexdigest()
 
 CHANNELS = {"douyin", "xiaohongshu", "tieba", "wecom", "referral", "other"}
 
+logger = get_logger(__name__)
+
+
+def _resolve_channel(campaign_id: str, raw_channel: str, sig: str, exp: str) -> tuple[str, str]:
+    """返回 (最终渠道, sign_status)。
+
+    验签基于**原始** ch（归一后），先验签再做白名单收敛：否则改成一个不在白名单的
+    渠道会被先折叠成 other，从而"看起来合规"却掩盖了篡改。
+    """
+    settings = get_settings()
+    mode = (settings.lead_param_sign_mode or MODE_WARN).strip().lower()
+    raw = (raw_channel or "").strip().lower()
+    trusted, status = resolve_sign(
+        settings.lead_param_signing_key, mode, campaign_id, raw, sig, exp
+    )
+    channel = raw if raw in CHANNELS else "other"
+
+    if status in (STATUS_INVALID, STATUS_MISSING):
+        # 灰度期就是要看见这些信号；日志只记渠道/活动/状态，不记签名原值
+        logger.warning(
+            "[sign] 渠道验签未通过 channel=%s campaign=%s status=%s mode=%s",
+            channel,
+            campaign_id,
+            status,
+            mode,
+        )
+        if mode == MODE_ENFORCE:
+            # 不丢线索：只是把渠道降级为固定枚举，不参与 ROI 归因
+            return UNKNOWN_CHANNEL, status
+    return channel, status
+
 
 def get_promo_client() -> PromoClient:
     return PromoClient()
 
 
 def _render(request: Request, campaign_id: str, channel: str, *, error: str = "", success: bool = False,
-            request_id: str = "", status_code: int = 200) -> HTMLResponse:
+            request_id: str = "", status_code: int = 200, sig: str = "", exp: str = "") -> HTMLResponse:
     # 必须用 (request, name, context) 新签名：Starlette 1.x 已移除旧的 (name, context) 形式，
     # 传旧签名时第一个参数被当成 request、context 被当成模板名，运行期报 unhashable type: 'dict'
     return templates.TemplateResponse(
@@ -62,15 +102,24 @@ def _render(request: Request, campaign_id: str, channel: str, *, error: str = ""
             "request_id": request_id or uuid.uuid4().hex,
             "error": error,
             "success": success,
+            "sig": sig,
+            "exp": exp,
         },
         status_code=status_code,
     )
 
 
 @router.get("/p/{campaign_id}", response_class=HTMLResponse)
-def lead_form(request: Request, campaign_id: str, ch: str = Query("other")) -> HTMLResponse:
-    channel = ch if ch in CHANNELS else "other"
-    return _render(request, campaign_id, channel)
+def lead_form(
+    request: Request,
+    campaign_id: str,
+    ch: str = Query("other"),
+    sig: str = Query(""),
+    exp: str = Query(""),
+) -> HTMLResponse:
+    channel, _status = _resolve_channel(campaign_id, ch, sig, exp)
+    # sig/exp 原样回填到表单，提交时再验一次：光校验 GET 挡不住直接 POST 的攻击
+    return _render(request, campaign_id, channel, sig=sig, exp=exp)
 
 
 @router.post("/p/{campaign_id}", response_class=HTMLResponse)
@@ -81,10 +130,12 @@ def submit_lead(
     agree: Optional[str] = Form(None),
     requestId: str = Form(""),
     ch: str = Form("other"),
+    sig: str = Form(""),
+    exp: str = Form(""),
     db: Session = Depends(get_db),
     promo: PromoClient = Depends(get_promo_client),
 ) -> HTMLResponse:
-    channel = ch if ch in CHANNELS else "other"
+    channel, sign_status = _resolve_channel(campaign_id, ch, sig, exp)
 
     if agree is None:
         # 同意只来自勾选框：后端强制校验，前端 disabled 只是提示
@@ -101,6 +152,7 @@ def submit_lead(
             request_id=requestId,
             client_ip=request.client.host if request.client else "",
             user_agent=request.headers.get("user-agent", ""),
+            sign_status=sign_status,
         )
     except AppError as exc:
         # 页面要能直接看到这句提示，所以这里不用全局 JSON 信封兜底
@@ -117,7 +169,7 @@ def submit_lead(
             request, campaign_id, channel, error="手机号格式不正确，请检查后重试", request_id=requestId
         )
 
-    return _render(request, campaign_id, channel, success=True, request_id=requestId)
+    return _render(request, campaign_id, channel, success=True, request_id=requestId, sig=sig, exp=exp)
 
 
 @router.post("/api/leads", response_class=JSONResponse)
@@ -135,16 +187,23 @@ def submit_lead_json(
     if agree is not True:
         return JSONResponse(envelope(6006, "请先勾选同意", None), status_code=400)
 
+    campaign_id = str(payload.get("campaignId") or "")
+    raw_ch = str(payload.get("ch") or "")
+    raw_sig = str(payload.get("sig") or "")
+    raw_exp = str(payload.get("exp") or "")
+    channel, sign_status = _resolve_channel(campaign_id, raw_ch, raw_sig, raw_exp)
+
     result = create_lead(
         db,
-        channel=str(payload.get("ch") or "other"),
-        campaign_id=str(payload.get("campaignId") or ""),
+        channel=channel,
+        campaign_id=campaign_id,
         phone=str(payload.get("phone") or ""),
         consent=ConsentInput(version=CONSENT_VERSION, text_hash=CONSENT_TEXT_HASH, source="h5_form"),
         client=promo,
         request_id=str(payload.get("requestId") or ""),
         client_ip=request.client.host if request.client else "",
         user_agent=request.headers.get("user-agent", ""),
+        sign_status=sign_status,
     )
     if result.lead is None:
         return JSONResponse(envelope(2004, "手机号不可用", {"reason": result.error_reason}), status_code=400)

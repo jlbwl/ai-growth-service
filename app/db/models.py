@@ -84,6 +84,8 @@ class Lead(Base):
     phone_tail: Mapped[str] = mapped_column(String(4), nullable=False, default="")
     channel: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
     campaign_id: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    # 渠道参数验签结果：off / valid / invalid / missing（见 core/signing.py）
+    sign_status: Mapped[str] = mapped_column(String(16), nullable=False, default="off")
 
     consent_version: Mapped[str] = mapped_column(String(32), nullable=False)
     consent_text_hash: Mapped[str] = mapped_column(String(64), nullable=False)

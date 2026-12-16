@@ -48,7 +48,39 @@ uvicorn app.main:app --reload --port 3100
 curl -s localhost:3100/health | python -m json.tool
 ```
 
-留资页：<http://127.0.0.1:3100/p/test-p1?ch=douyin>
+留资页：<http://127.0.0.1:3100/p/test-p1?ch=douyin>（不带 sig，warn 模式下会记 `sign_status=missing`）
+
+## 渠道参数防篡改
+
+`ch`（query）与 `campaign_id`（路径）都是明文，改任意一个都能把业绩挪到别的渠道/活动，
+所以**两者一起签**：
+
+```
+签名串 = v1|<campaign_id>|<ch>|<exp>       # 各自 trim + 小写
+sig    = hex(HMAC-SHA256(LEAD_PARAM_SIGNING_KEY, 签名串))[:32]
+链接   = /p/{campaign_id}?ch={ch}&sig={sig}[&exp={unix秒}]
+```
+
+- `exp` **可选且默认不带**：抖音/小红书的主页链接是长期固定的，强制短期过期会让历史物料集体失效。
+- 生成链接（密钥只从 env 读，不打印）：
+  ```bash
+  python -m scripts.sign_url --campaign test-e2e --ch douyin
+  python -m scripts.sign_url --campaign test-e2e --ch douyin --expire-seconds 604800   # 需要过期才加
+  ```
+- 三态开关 `LEAD_PARAM_SIGN_MODE`（默认 `warn`），结果写入 `leads.sign_status`：
+
+| 模式 | 验签失败时 | sign_status |
+|---|---|---|
+| `off` | 不验签，行为同改造前 | `off` |
+| `warn` | 线索照收，渠道仍用提交值，只打告警日志 | `invalid` / `missing` |
+| `enforce` | 线索照收，但渠道降级为固定枚举 `unknown` | `invalid` / `missing` |
+
+### 切换到 enforce 的步骤
+
+1. `warn` 下观察至少一个完整周期，确认 `sign_status in ('invalid','missing')` 的量级与来源（旧物料还是被改）；
+2. 把历史物料全部换成 `python -m scripts.sign_url` 生成的新链接；
+3. 改 `.env` 的 `LEAD_PARAM_SIGN_MODE=enforce`，`systemctl restart ai-growth`；
+4. 观察 `leads` 里 `channel='unknown'` 的占比，异常则改回 `warn` 并重启（无需回滚代码）。
 
 ## 测试与检查
 

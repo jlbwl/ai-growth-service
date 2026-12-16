@@ -121,6 +121,7 @@ def create_lead(
     request_id: str = "",
     client_ip: str = "",
     user_agent: str = "",
+    sign_status: str = "off",
 ) -> CreateLeadResult:
     """校验 → 调 promo（promo 算哈希并落 lead_source）→ 用返回值落本地 leads。
 
@@ -199,6 +200,7 @@ def create_lead(
     lead.phone_tail = promo_tail
     lead.channel = channel
     lead.campaign_id = campaign_id
+    lead.sign_status = sign_status
     lead.consent_version = consent.version
     lead.consent_text_hash = consent.text_hash
     lead.consent_source = consent.source

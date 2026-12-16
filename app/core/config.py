@@ -35,6 +35,8 @@ class Settings(BaseSettings):
     # 哈希由 promo 用它的 INTERNAL_PHONE_HASH_KEY 计算并随响应回传，本地只存返回值。
 
     lead_param_signing_key: str = Field("", alias="LEAD_PARAM_SIGNING_KEY")
+    # 渠道参数防篡改三态：off / warn（默认，灰度观察）/ enforce
+    lead_param_sign_mode: str = Field("warn", alias="LEAD_PARAM_SIGN_MODE")
     public_base_path: str = Field("", alias="PUBLIC_BASE_PATH")
     # 反代前缀：Nginx 用 proxy_pass 带尾斜杠已剥掉该前缀，这里只用于生成绝对 URL
     root_path: str = Field("", alias="ROOT_PATH")
