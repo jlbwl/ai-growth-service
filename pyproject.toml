@@ -1,0 +1,61 @@
+[project]
+name = "ai-growth-service"
+version = "0.1.0"
+description = "AI 智能获客引流系统：公域内容 → 留资 → 会话 → AI 答疑 → 线索回流放单系统"
+requires-python = ">=3.9"
+dependencies = [
+  "fastapi>=0.110",
+  "uvicorn[standard]>=0.27",
+  "pydantic>=2.6,<3",
+  "pydantic-settings>=2.2",
+  "SQLAlchemy>=2.0,<2.1",
+  "alembic>=1.13",
+  "PyMySQL>=1.1",
+  "httpx>=0.27",
+  "Jinja2>=3.1",
+  "python-multipart>=0.0.9",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8",
+  "ruff>=0.4",
+  "mypy>=1.9",
+]
+
+[tool.ruff]
+target-version = "py39"
+line-length = 110
+exclude = [".venv", "alembic/versions"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "S", "C4"]
+ignore = [
+  "S101",  # 测试里 assert 是正常用法
+  "S104",  # 服务端绑定 0.0.0.0 由部署层决定
+  "B008",  # FastAPI 依赖注入必须用函数调用做默认值
+  # 本机只装了 Python 3.9：`list[X]`/`X | None` 在 pydantic、SQLAlchemy 求值注解时
+  # 会抛 TypeError（它们会真实 eval 注解字符串），因此保留 typing.List/Optional/Union。
+  "UP006",
+  "UP007",
+  "UP035",
+  "UP045",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S105", "S106", "S311"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+filterwarnings = ["ignore::DeprecationWarning"]
+
+[tool.mypy]
+python_version = "3.9"
+ignore_missing_imports = true
+warn_unused_ignores = false
+check_untyped_defs = true
+files = ["app"]
+
+[tool.setuptools]
+packages = ["app"]

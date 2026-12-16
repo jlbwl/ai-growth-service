@@ -1,0 +1,68 @@
+# AI 智能获客引流系统（ai-growth-service）
+
+公域内容（抖音/小红书/贴吧）→ 留资页 → 会话 → （后续）AI 答疑 → 线索回流放单系统，形成"哪条内容带来多少有效粉"的闭环。
+
+## 与「金卢比自推广」（promo-hub）的关系
+
+**物理隔离**
+
+| 维度 | 本系统 | promo-hub |
+|---|---|---|
+| 仓库 | 独立仓库 | 独立仓库 |
+| 进程 | 独立进程（uvicorn） | PM2 `promo-api` |
+| 数据库 | 独立库 `growth_db` | 独立库（**互不连接**） |
+| 密钥 | 自己的 `WECOM_*` / `PROMO_INTERNAL_*` | 自己的 `DB_*` / `JWT_SECRET` / 短信 AK |
+| 发布 | 独立流水线 | 独立流水线 |
+| 对外入口 | Nginx 路径 `/growth-api/` | `/api/`、`/user/`、`/admin/` |
+
+**逻辑打通**（只有两条窄缝，绝不互相读库）
+
+1. 服务间接口：本系统 → promo 的 `/internal/v1/*`（HMAC-SHA256 签名，±300s 时间窗 + nonce 去重）；
+2. 事件拉取：本系统用 `seq` 游标 + `upperBound` 一致快照，主动拉 promo 的 `user.registered` / `order.first_approved`。
+
+契约见 `promo-hub/docs/contracts/openapi.internal.v1.yaml`（v1.1.0）与配套说明。
+
+## 关键约束
+
+- 本系统**不存明文手机号**，只存 `phoneHash`（HMAC）与后四位；明文只在内存里活到调用 promo 为止。
+- `PHONE_HASH_KEY` **必须与 promo 的 `INTERNAL_PHONE_HASH_KEY` 完全一致**，否则两侧哈希永不相等、lookup 永远 unmatched。
+- 手机号规范化必须与 promo 的 `normalizePhone` 逐条一致（见 `tests/test_phone.py` 的 28 条用例）。
+- 企微未认证前：回调路由就位但返回 503，主动触达一律 `feature_disabled`。
+
+## 本地启动
+
+```bash
+python3 -m venv .venv && source .venv/bin/activate
+pip install -e ".[dev]"
+
+cp .env.example .env          # 填 PHONE_HASH_KEY（与 promo 一致）等
+alembic upgrade head          # 建表（默认 sqlite，生产改 GROWTH_DB_URL）
+
+uvicorn app.main:app --reload --port 3100
+curl -s localhost:3100/health | python -m json.tool
+```
+
+留资页：<http://127.0.0.1:3100/p/test-p1?ch=douyin>
+
+## 测试与检查
+
+```bash
+pytest -q
+ruff check .
+mypy app            # 可选，类型基线较宽松
+```
+
+## 目录
+
+```
+app/
+  api/         health / 留资页 / 企微回调
+  channels/    渠道适配器（base/h5_form/wecom_kf）+ 主动触达接口
+  core/        config（pydantic-settings）/ logging（9 类脱敏）/ phone / security / errors
+  db/          models（conversations/messages/leads/outbox_events/pull_cursors）+ session
+  services/    promo client（HMAC）/ leads / events
+  templates/   服务端渲染留资页（无前端构建链）
+  static/
+alembic/       基线迁移
+tests/
+```

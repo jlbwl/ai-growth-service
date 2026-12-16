@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# 环境变量（密钥只存在服务器 .env，绝不入库）
+.env
+.env.*
+!.env.example
+
+# 本地数据
+*.sqlite3
+*.db
+data/
+logs/
+*.log
+
+# 编辑器/系统
+.DS_Store
+.idea/
+.vscode/

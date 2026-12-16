@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>名额登记</title>
+  <link rel="stylesheet" href="{{ base_path }}/static/style.css" />
+</head>
+<body>
+  <main class="card">
+    {% if success %}
+      <h1>提交成功</h1>
+      <p class="muted">我们会在 24 小时内与你联系，请保持手机畅通。</p>
+    {% else %}
+      <h1>登记一个名额</h1>
+      <p class="muted">仅需手机号，用于开通账号与后续联系。</p>
+
+      {% if error %}<p class="error">{{ error }}</p>{% endif %}
+
+      <form method="post" action="" id="leadForm">
+        <input type="hidden" name="requestId" value="{{ request_id }}" />
+        <input type="hidden" name="ch" value="{{ channel }}" />
+        <label class="field">
+          <span>手机号</span>
+          <input type="tel" name="phone" inputmode="numeric" autocomplete="tel"
+                 placeholder="请输入 11 位手机号" maxlength="20" required />
+        </label>
+
+        <label class="agree">
+          <input type="checkbox" name="agree" id="agree" value="1" />
+          <span>{{ consent_text }}</span>
+        </label>
+
+        <button type="submit" id="submitBtn" disabled>提交登记</button>
+      </form>
+      <p class="tiny">我们仅收集手机号用于联系与开户，不会索取身份证、银行卡或密码。</p>
+    {% endif %}
+  </main>
+  <script>
+    // 默认不勾选；不勾选则按钮禁用（后端仍会强制校验，前端只是提示）
+    (function () {
+      var agree = document.getElementById('agree');
+      var btn = document.getElementById('submitBtn');
+      if (!agree || !btn) return;
+      function sync() { btn.disabled = !agree.checked; }
+      agree.addEventListener('change', sync);
+      sync();
+    })();
+  </script>
+</body>
+</html>

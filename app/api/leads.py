@@ -1,0 +1,147 @@
+"""留资页（服务端渲染，无前端构建链）。
+
+路径 `/p/{campaign_id}?ch=douyin&sig=...`：
+- 同意勾选默认不勾，不勾则提交按钮禁用（前端）且后端强制校验（后端，前端可被绕过）；
+- 提交后：本地写 leads → 调 promo internal/leads；promo 不可用时仍然成功落库，
+  由 promo_sync_status=failed 标记，后台重试，不把错误暴露给用户。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import uuid
+from datetime import datetime
+from pathlib import Path
+from typing import Optional
+
+from fastapi import APIRouter, Depends, Form, Query, Request
+from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.templating import Jinja2Templates
+from sqlalchemy.orm import Session
+
+from app.core.config import get_settings
+from app.core.errors import envelope
+from app.db.session import get_db
+from app.services.leads import ConsentInput, create_lead, sync_lead_to_promo
+from app.services.promo_client import PromoClient
+
+router = APIRouter(tags=["lead-form"])
+
+TEMPLATES_DIR = Path(__file__).resolve().parent.parent / "templates"
+templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
+
+CONSENT_VERSION = "2026-12-16"
+CONSENT_TEXT = (
+    "我已阅读并同意《个人信息处理规则》，同意平台使用我填写的手机号与我联系，"
+    "并用于账号注册、业务办理与流程通知；未完成注册时可能通过电话或微信回访。"
+    "我可随时要求删除或撤回同意。"
+)
+CONSENT_TEXT_HASH = hashlib.sha256(CONSENT_TEXT.encode("utf-8")).hexdigest()
+
+CHANNELS = {"douyin", "xiaohongshu", "tieba", "wecom", "referral", "other"}
+
+
+def get_promo_client() -> PromoClient:
+    return PromoClient()
+
+
+def _render(request: Request, campaign_id: str, channel: str, *, error: str = "", success: bool = False,
+            request_id: str = "") -> HTMLResponse:
+    return templates.TemplateResponse(
+        "lead_form.html",
+        {
+            "request": request,
+            "base_path": get_settings().public_base_path,
+            "campaign_id": campaign_id,
+            "channel": channel,
+            "consent_text": CONSENT_TEXT,
+            "consent_version": CONSENT_VERSION,
+            "request_id": request_id or uuid.uuid4().hex,
+            "error": error,
+            "success": success,
+        },
+    )
+
+
+@router.get("/p/{campaign_id}", response_class=HTMLResponse)
+def lead_form(request: Request, campaign_id: str, ch: str = Query("other")) -> HTMLResponse:
+    channel = ch if ch in CHANNELS else "other"
+    return _render(request, campaign_id, channel)
+
+
+@router.post("/p/{campaign_id}", response_class=HTMLResponse)
+def submit_lead(
+    request: Request,
+    campaign_id: str,
+    phone: str = Form(""),
+    agree: Optional[str] = Form(None),
+    requestId: str = Form(""),
+    ch: str = Form("other"),
+    db: Session = Depends(get_db),
+    promo: PromoClient = Depends(get_promo_client),
+) -> HTMLResponse:
+    channel = ch if ch in CHANNELS else "other"
+
+    if agree is None:
+        # 同意只来自勾选框：后端强制校验，前端 disabled 只是提示
+        return _render(request, campaign_id, channel, error="请先勾选同意后再提交", request_id=requestId)
+
+    result = create_lead(
+        db,
+        channel=channel,
+        campaign_id=campaign_id,
+        phone=phone,
+        consent=ConsentInput(version=CONSENT_VERSION, text_hash=CONSENT_TEXT_HASH, source="h5_form"),
+        request_id=requestId,
+        client_ip=request.client.host if request.client else "",
+        user_agent=request.headers.get("user-agent", ""),
+    )
+    if result.lead is None or not result.normalized_phone:
+        return _render(
+            request, campaign_id, channel, error="手机号格式不正确，请检查后重试", request_id=requestId
+        )
+
+    sync_lead_to_promo(db, result.lead, result.normalized_phone, client=promo)
+    return _render(request, campaign_id, channel, success=True, request_id=requestId)
+
+
+@router.post("/api/leads", response_class=JSONResponse)
+def submit_lead_json(
+    request: Request,
+    payload: dict,
+    db: Session = Depends(get_db),
+    promo: PromoClient = Depends(get_promo_client),
+) -> JSONResponse:
+    """给未来 H5/小程序用的 JSON 入口，字段与表单一致。"""
+    agree = payload.get("agree")
+    if agree is not True:
+        return JSONResponse(envelope(6006, "请先勾选同意", None), status_code=400)
+
+    result = create_lead(
+        db,
+        channel=str(payload.get("ch") or "other"),
+        campaign_id=str(payload.get("cp") or ""),
+        phone=str(payload.get("phone") or ""),
+        consent=ConsentInput(version=CONSENT_VERSION, text_hash=CONSENT_TEXT_HASH, source="h5_form"),
+        request_id=str(payload.get("requestId") or ""),
+        client_ip=request.client.host if request.client else "",
+        user_agent=request.headers.get("user-agent", ""),
+    )
+    if result.lead is None:
+        return JSONResponse(envelope(2004, "手机号不可用", {"reason": result.error_reason}), status_code=400)
+
+    ok = sync_lead_to_promo(db, result.lead, result.normalized_phone, client=promo)
+    return JSONResponse(
+        envelope(
+            0,
+            "ok",
+            {
+                "leadId": result.lead.id,
+                "leadStatus": result.lead.lead_status,
+                "matchStatus": result.lead.match_status,
+                "promoSynced": ok,
+                "createdAt": result.lead.created_at.isoformat(),
+                "serverTime": datetime.utcnow().isoformat(),
+            },
+        )
+    )

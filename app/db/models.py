@@ -1,0 +1,133 @@
+"""growth 侧数据模型（独立库，绝不与 promo 共库）。
+
+设计原则（对齐 P1 清单 / 契约）：
+- 主键永不用第三方 ID：conversations/messages 用内部 id，第三方 id 只作可空列；
+- 消息双向统一模型，幂等键 = (channel, provider_msg_id)，企微重推/重复拉取靠它兜住；
+- leads 只存渠道归因与合规凭证，不存业绩归属；
+- outbox 保存待推 promo 的事件，promo 侧的 event_outbox 是另一套（那是它推给我们的），两者不要混。
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any, Optional
+
+from sqlalchemy import (
+    JSON,
+    BigInteger,
+    Boolean,
+    DateTime,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+)
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+
+def utcnow() -> datetime:
+    """统一用 UTC naive 存库，展示层再转 +08:00（避免本地时区漂移）。"""
+    return datetime.utcnow()
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class Conversation(Base):
+    __tablename__ = "conversations"
+
+    id: Mapped[str] = mapped_column(String(48), primary_key=True)
+    channel: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    # 第三方侧用户标识（未来企微 external_userid / kf 外部 id），MVP 为空
+    channel_user_id: Mapped[Optional[str]] = mapped_column(String(128), nullable=True, index=True)
+    campaign_id: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="open")
+    lead_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
+    last_message_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow, onupdate=utcnow)
+
+
+class Message(Base):
+    __tablename__ = "messages"
+    __table_args__ = (
+        # 幂等键：同一渠道同一条外部消息只落一次（企微会重推、kf 会重复拉）
+        UniqueConstraint("channel", "provider_msg_id", name="uniq_message_provider"),
+    )
+
+    id: Mapped[str] = mapped_column(String(48), primary_key=True)
+    conversation_id: Mapped[str] = mapped_column(
+        String(48), ForeignKey("conversations.id"), nullable=False, index=True
+    )
+    channel: Mapped[str] = mapped_column(String(32), nullable=False)
+    direction: Mapped[str] = mapped_column(String(8), nullable=False)  # inbound / outbound
+    provider_msg_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    content: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    occurred_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow)
+    raw_payload: Mapped[Optional[Any]] = mapped_column(JSON, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow)
+
+
+class Lead(Base):
+    __tablename__ = "leads"
+
+    # leadId 由本系统生成（lead_<ts>_<rand>），与 promo 侧同名字段一一对应
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    phone_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
+    phone_tail: Mapped[str] = mapped_column(String(4), nullable=False, default="")
+    channel: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    campaign_id: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+
+    consent_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    consent_text_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    consent_source: Mapped[str] = mapped_column(String(24), nullable=False)
+    consent_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    consent_revoked_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    consent_ip: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    consent_user_agent: Mapped[str] = mapped_column(String(512), nullable=False, default="")
+
+    match_status: Mapped[str] = mapped_column(String(24), nullable=False, default="unknown")
+    lead_status: Mapped[str] = mapped_column(String(24), nullable=False, default="pending")
+    promo_user_id: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    is_first_touch: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+
+    # 与 promo 的同步状态：pending / synced / failed（失败可重试，不丢线索）
+    promo_sync_status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending", index=True)
+    promo_sync_error: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    promo_synced_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+
+    expire_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow, onupdate=utcnow)
+
+
+class OutboxEvent(Base):
+    """待推送/待处理事件的本地队列（进程重启不丢）。"""
+
+    __tablename__ = "outbox_events"
+    __table_args__ = (UniqueConstraint("event_type", "aggregate_id", name="uniq_outbox_aggregate"),)
+
+    seq: Mapped[int] = mapped_column(
+        BigInteger().with_variant(Integer, "sqlite"), primary_key=True, autoincrement=True
+    )
+    event_type: Mapped[str] = mapped_column(String(48), nullable=False, index=True)
+    aggregate_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    payload: Mapped[Optional[Any]] = mapped_column(JSON, nullable=True)
+    occurred_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow)
+    published_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    last_error: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow)
+
+
+class PullCursor(Base):
+    """拉取 promo 事件用的游标与一致快照上界。"""
+
+    __tablename__ = "pull_cursors"
+
+    name: Mapped[str] = mapped_column(String(48), primary_key=True)
+    cursor: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    upper_bound: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow, onupdate=utcnow)
