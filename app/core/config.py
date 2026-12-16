@@ -31,8 +31,8 @@ class Settings(BaseSettings):
     wecom_aes_key: str = Field("", alias="WECOM_AES_KEY")
     wecom_kf_secret: str = Field("", alias="WECOM_KF_SECRET")
 
-    phone_hash_key: str = Field("", alias="PHONE_HASH_KEY")
-    phone_hash_key_id: str = Field("h1", alias="PHONE_HASH_KEY_ID")
+    # 注意：本系统不持有手机号哈希密钥（PHONE_HASH_KEY）。
+    # 哈希由 promo 用它的 INTERNAL_PHONE_HASH_KEY 计算并随响应回传，本地只存返回值。
 
     lead_param_signing_key: str = Field("", alias="LEAD_PARAM_SIGNING_KEY")
     public_base_path: str = Field("", alias="PUBLIC_BASE_PATH")

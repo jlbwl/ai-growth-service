@@ -2,8 +2,8 @@
 
 路径 `/p/{campaign_id}?ch=douyin&sig=...`：
 - 同意勾选默认不勾，不勾则提交按钮禁用（前端）且后端强制校验（后端，前端可被绕过）；
-- 提交后：本地写 leads → 调 promo internal/leads；promo 不可用时仍然成功落库，
-  由 promo_sync_status=failed 标记，后台重试，不把错误暴露给用户。
+- 提交后：调 promo `internal/leads`（由 promo 算 phoneHash）→ 用回传值写本地 leads；
+  promo 不可用时仍然落库（无哈希），由 promo_sync_status=failed 标记，不把错误暴露给用户。
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ from sqlalchemy.orm import Session
 from app.core.config import get_settings
 from app.core.errors import envelope
 from app.db.session import get_db
-from app.services.leads import ConsentInput, create_lead, sync_lead_to_promo
+from app.services.leads import ConsentInput, create_lead
 from app.services.promo_client import PromoClient
 
 router = APIRouter(tags=["lead-form"])
@@ -92,6 +92,7 @@ def submit_lead(
         campaign_id=campaign_id,
         phone=phone,
         consent=ConsentInput(version=CONSENT_VERSION, text_hash=CONSENT_TEXT_HASH, source="h5_form"),
+        client=promo,
         request_id=requestId,
         client_ip=request.client.host if request.client else "",
         user_agent=request.headers.get("user-agent", ""),
@@ -101,7 +102,6 @@ def submit_lead(
             request, campaign_id, channel, error="手机号格式不正确，请检查后重试", request_id=requestId
         )
 
-    sync_lead_to_promo(db, result.lead, result.normalized_phone, client=promo)
     return _render(request, campaign_id, channel, success=True, request_id=requestId)
 
 
@@ -123,6 +123,7 @@ def submit_lead_json(
         campaign_id=str(payload.get("cp") or ""),
         phone=str(payload.get("phone") or ""),
         consent=ConsentInput(version=CONSENT_VERSION, text_hash=CONSENT_TEXT_HASH, source="h5_form"),
+        client=promo,
         request_id=str(payload.get("requestId") or ""),
         client_ip=request.client.host if request.client else "",
         user_agent=request.headers.get("user-agent", ""),
@@ -130,7 +131,6 @@ def submit_lead_json(
     if result.lead is None:
         return JSONResponse(envelope(2004, "手机号不可用", {"reason": result.error_reason}), status_code=400)
 
-    ok = sync_lead_to_promo(db, result.lead, result.normalized_phone, client=promo)
     return JSONResponse(
         envelope(
             0,
@@ -139,7 +139,7 @@ def submit_lead_json(
                 "leadId": result.lead.id,
                 "leadStatus": result.lead.lead_status,
                 "matchStatus": result.lead.match_status,
-                "promoSynced": ok,
+                "promoSynced": result.synced,
                 "createdAt": result.lead.created_at.isoformat(),
                 "serverTime": datetime.utcnow().isoformat(),
             },

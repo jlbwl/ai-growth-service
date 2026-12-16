@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import base64
 import os
 import pathlib
 from typing import Generator
@@ -11,8 +10,9 @@ import pytest
 os.environ["APP_ENV"] = "test"
 os.environ["LOG_LEVEL"] = "WARNING"
 os.environ["GROWTH_DB_URL"] = "sqlite+pysqlite:///./test_growth.sqlite3"
-os.environ["PHONE_HASH_KEY"] = base64.b64encode(b"\x07" * 32).decode()
-os.environ["PHONE_HASH_KEY_ID"] = "h1"
+# 本系统不持有手机号哈希密钥：确保外部 shell 里即便有也不生效
+os.environ.pop("PHONE_HASH_KEY", None)
+os.environ.pop("PHONE_HASH_KEY_ID", None)
 os.environ["PROMO_INTERNAL_KEYS"] = '{"test-2026a":"secret-a"}'
 os.environ["PROMO_INTERNAL_KEY_ID"] = "test-2026a"
 os.environ["PROMO_BASE_URL"] = "http://127.0.0.1:9"

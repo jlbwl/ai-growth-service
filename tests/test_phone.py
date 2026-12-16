@@ -1,10 +1,9 @@
 from __future__ import annotations
 
-import base64
+import os
 
-from app.core.phone import hash_phone, normalize_phone, phone_tail
-
-KEY = base64.b64encode(b"\x07" * 32).decode()  # 与 conftest 的 PHONE_HASH_KEY 一致
+from app.core.config import Settings
+from app.core.phone import normalize_phone
 
 # 与 promo 侧 28 条用例逐条对应（顺序、reason 都必须一致）
 CASES = [
@@ -46,7 +45,8 @@ def test_normalize_cases_match_contract() -> None:
         assert actual == expected, f"{raw!r} -> {actual} != {expected}"
 
 
-def test_same_hash_for_all_variants() -> None:
+def test_same_normalized_value_for_all_variants() -> None:
+    """各种写法必须收敛到同一个号码——这是 promo 侧算出的哈希能相等的唯一前提。"""
     variants = [
         "13800138000",
         " 13800138000 ",
@@ -59,17 +59,20 @@ def test_same_hash_for_all_variants() -> None:
         "138\u200b0013\u200b8000",
         "＋86 13800138000",
     ]
-    hashes = {hash_phone(normalize_phone(v).value, KEY) for v in variants}
-    assert len(hashes) == 1
-    only = hashes.pop()
-    assert len(only) == 64
-    assert only == only.lower()
+    assert {normalize_phone(v).value for v in variants} == {"13800138000"}
 
 
-def test_masked_and_empty_produce_no_hash() -> None:
+def test_masked_and_empty_are_invalid() -> None:
     for raw in ("138****8000", "", "   ", None):
         assert normalize_phone(raw).ok is False
 
 
-def test_phone_tail() -> None:
-    assert phone_tail("13800138000") == "8000"
+def test_growth_does_not_compute_phone_hash() -> None:
+    """哈希只在 promo 侧算：本地不得再有哈希入口，也不得有哈希密钥配置。"""
+    import app.core.phone as phone_mod
+
+    assert not hasattr(phone_mod, "hash_phone")
+    assert not hasattr(phone_mod, "split_phone_hash")
+    assert not [name for name in Settings.model_fields if "phone_hash" in name]
+    assert "PHONE_HASH_KEY" not in os.environ
+    assert "PHONE_HASH_KEY_ID" not in os.environ

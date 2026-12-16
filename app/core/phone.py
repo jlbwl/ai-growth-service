@@ -1,7 +1,12 @@
-"""手机号规范化与哈希。
+"""手机号规范化（**不计算哈希**）。
 
-**必须与 promo 侧 `apps/api/src/internal/phone/normalize.ts` 逐条一致**：
-任一侧改了规则而另一侧没改，就会出现"看起来都对、就是匹配不上"的隐性故障。
+哈希只在 promo 侧用 `INTERNAL_PHONE_HASH_KEY` 计算并随 `internal/v1/leads` 响应回传，
+本系统不持有那把 key、也不做本地哈希——本地算一份只会多一份泄漏面，且一旦两侧
+key 不一致就会产生"看起来都对、就是匹配不上"的隐性故障。
+
+规范化规则必须与 promo 侧 `apps/api/src/internal/phone/normalize.ts` 逐条一致：
+本系统先本地过一遍，仅为在调 promo 之前拦下明显非法输入（省一次网络往返）；
+最终落库用的哈希与后四位一律以 promo 返回值为准。
 用例见《ai-growth-normalizePhone-用例.md》（28 条）。
 
 8 步顺序（不可调换）：
@@ -11,11 +16,9 @@
 
 from __future__ import annotations
 
-import hashlib
-import hmac
 import re
 from dataclasses import dataclass
-from typing import Optional, Tuple, Union
+from typing import Union
 
 _FULLWIDTH_OFFSET = 0xFEE0
 _ZERO_WIDTH = dict.fromkeys(map(ord, "\u200b\u200c\u200d\u2060\ufeff"), None)
@@ -80,27 +83,3 @@ def normalize_phone(raw: Union[str, None]) -> NormalizeResult:
     if len(text) != 11:
         return NormalizeResult(False, "", "length")
     return NormalizeResult(False, "", "not_mobile")
-
-
-def phone_tail(normalized: str) -> str:
-    return normalized[-4:]
-
-
-def hash_phone(normalized: str, key_b64: str) -> str:
-    """HMAC-SHA256(normalize(phone))，输出 64 位小写 hex。
-
-    与 promo 的 `INTERNAL_PHONE_HASH_KEY` 必须是同一把 key、同一个 keyId，
-    否则两侧哈希永不相等。
-    """
-    import base64
-
-    key = base64.b64decode(key_b64)
-    return hmac.new(key, normalized.encode("utf-8"), hashlib.sha256).hexdigest()
-
-
-def split_phone_hash(phone: str, key_b64: str) -> Tuple[Optional[str], str, str]:
-    """返回 (hash 或 None, tail, reason)。"""
-    result = normalize_phone(phone)
-    if not result.ok:
-        return None, "", result.reason
-    return hash_phone(result.value, key_b64), phone_tail(result.value), ""

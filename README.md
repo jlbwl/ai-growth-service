@@ -24,9 +24,9 @@
 
 ## 关键约束
 
-- 本系统**不存明文手机号**，只存 `phoneHash`（HMAC）与后四位；明文只在内存里活到调用 promo 为止。
-- `PHONE_HASH_KEY` **必须与 promo 的 `INTERNAL_PHONE_HASH_KEY` 完全一致**，否则两侧哈希永不相等、lookup 永远 unmatched。
-- 手机号规范化必须与 promo 的 `normalizePhone` 逐条一致（见 `tests/test_phone.py` 的 28 条用例）。
+- 本系统**不存明文手机号**，只存 promo 回传的 `phoneHash` 与后四位；明文只在内存里活到调用 promo 为止，不落库、不进日志。
+- 本系统**不持有 `PHONE_HASH_KEY`、不做本地哈希**：哈希由 promo 用它的 `INTERNAL_PHONE_HASH_KEY` 计算并随 `POST /internal/v1/leads` 响应回传。这把 key 只存在 promo 一侧。
+- 手机号规范化必须与 promo 的 `normalizePhone` 逐条一致（见 `tests/test_phone.py` 的 28 条用例）；本地只在调 promo 前做一次校验，落库值一律以 promo 返回为准。
 - 企微未认证前：回调路由就位但返回 503，主动触达一律 `feature_disabled`。
 
 ## 本地启动
@@ -35,7 +35,7 @@
 python3 -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
 
-cp .env.example .env          # 填 PHONE_HASH_KEY（与 promo 一致）等
+cp .env.example .env          # 填 PROMO_INTERNAL_KEYS（与 promo 一致）等；不需要手机号哈希密钥
 alembic upgrade head          # 建表（默认 sqlite，生产改 GROWTH_DB_URL）
 
 uvicorn app.main:app --reload --port 3100
