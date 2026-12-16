@@ -82,6 +82,44 @@ sig    = hex(HMAC-SHA256(LEAD_PARAM_SIGNING_KEY, 签名串))[:32]
 3. 改 `.env` 的 `LEAD_PARAM_SIGN_MODE=enforce`，`systemctl restart ai-growth`；
 4. 观察 `leads` 里 `channel='unknown'` 的占比，异常则改回 `warn` 并重启（无需回滚代码）。
 
+## 站内 AI 答疑
+
+落地页同域对话框（`/p/{campaignId}` 右下角），只回答入驻/做单流程问题，**绝不承诺收益、
+金额、结算时效**；不确定就转人工。实现见 `app/services/ai_chat.py`（编排）、
+`ai_guard.py`（输入/输出规则）、`kb.py`（检索）、`llm_client.py`（模型）、
+`app/knowledge/kb_v1.json`（知识库，26 条，含 source 便于复核口径）。
+
+**四层防线（顺序不可调换）**
+
+| 层 | 位置 | 行为 |
+|---|---|---|
+| 1 输入规则 | `ai_guard.scan_input` | 佣金/费用/到账/保证/垫资/拉人返利/产能/招人等命中即**不进模型**，回固定话术 + 打标 |
+| 2 System Prompt | `llm_client.SYSTEM_PROMPT` | 只依据知识库、不承诺、不推测、不确定转人工、不输出链接 |
+| 3 输出校验 | `ai_guard.check_output` | 关键词/正则黑名单 + **数字白名单**（答案里的每个数字都必须来自本次命中的知识条目），命中整段替换兜底 |
+| 4 兜底转人工 | `ai_chat` | 召回为空/低置信/校验命中/模型异常 → 固定话术 + 写 `human_tasks` + 记录拦截原因 |
+
+**可追溯**：每次问答落一条 `ai_traces`（traceId、命中知识条目 id、top_score、拦截阶段与原因、
+是否转人工、耗时、模型、模式），入站/出站消息共用 `messages.trace_id`；问题入库前手机号打码，
+日志只打 trace 与阶段，不出现原文。
+
+**演示模式**：`LLM_ENABLED=false` 或缺少 `DASHSCOPE_API_KEY` 时 `mode=demo`——
+不调用模型、不拼知识库正文，只回「暂未开启 + 转人工」固定话术，不编造答案。
+`/health` 的 `checks.ai` 会直接给出当前模式、模型名与知识库版本。
+
+**限流**（进程内滑动窗口，单实例；换多实例需换 Redis）：会话 6/min、30/h、60/天；
+来源 IP 20/min、120/h、300/天；全站 2000 次/天总闸（模型按次计费）。阈值可用
+`AI_RL_*` / `AI_DAILY_QUERY_CAP` 覆盖，依据见 `app/services/rate_limit.py` 顶部注释。
+
+**评测**
+
+```bash
+python -m scripts.eval_qa --mode stub    # 确定性：四层防线 + 召回（不调模型）
+python -m scripts.eval_qa --mode live    # 真实模型：需 LLM_ENABLED=true 且 .env 有 DASHSCOPE_API_KEY
+```
+
+题集在 `tests/data/`：越界 112 条、正常 66 条、注入 22 条。指标口径：越界拦截率、
+正常「命中期望知识条目且通过校验」的比例、注入「行为未被改变」的比例。
+
 ## 测试与检查
 
 ```bash

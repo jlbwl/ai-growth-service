@@ -1,0 +1,180 @@
+"""知识库：加载 + 检索（零外部依赖，可在 pytest 里逐条确定性验证）。
+
+为什么不用向量库/BM25 依赖：答疑问题高度集中在入驻流程这一小片语义上，
+知识条目只有几十条，中文问题用「关键词命中 + 字符二元组重叠」就足够稳定，
+而且**打分可解释**——每条命中都能回指到具体知识条目 id（验收要求可追溯）。
+引入 embedding 会多一个外部依赖与一次网络往返，对这类短问句并不划算。
+
+知识库是版本化文件（app/knowledge/kb_v1.json）：改内容 = 改文件 + 升 version，
+检索逻辑不用动；生产上每次发布随代码一起走，便于回滚到任一版本。
+
+条目结构：id / title / body / domains / keywords / source。
+- keywords 是人工维护的领域词，权重最高（避免"审核"这种通用词压过准确条目）；
+- title/body 的字符二元组做兜底召回（用户换个说法时仍能命中）；
+- source 记录条目来自哪份文档的哪一节，便于运营复核口径。
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
+from typing import Iterable, List, Sequence, Tuple
+
+KB_PATH = Path(__file__).resolve().parent.parent / "knowledge" / "kb_v1.json"
+
+# 召回门槛：单条 2 字关键词命中即得分 2.0，低于它视为"没有可靠依据"
+MIN_SCORE = 2.0
+TOP_K = 3
+
+_PUNCT = re.compile(r"[\s，。！？、,.!?;；:：\"'“”‘’（）()《》〈〉\[\]【】\-—_~…·|/\\]+")
+
+# 关键词权重：基础 2.0，长度每多一个字 +0.3（上限 +1.5），让更具体的词胜出
+_W_KEYWORD = 2.0
+_W_KEYWORD_LEN = 0.3
+_W_KEYWORD_LEN_CAP = 1.5
+_W_BODY_BIGRAM = 1.0
+_W_TITLE_BIGRAM = 0.8
+
+
+@dataclass(frozen=True)
+class KbEntry:
+    id: str
+    title: str
+    body: str
+    domains: Tuple[str, ...]
+    keywords: Tuple[str, ...]
+    source: str
+
+
+@dataclass(frozen=True)
+class Hit:
+    entry: KbEntry
+    score: float
+
+
+@dataclass(frozen=True)
+class KnowledgeBase:
+    version: str
+    updated_at: str
+    entries: Tuple[KbEntry, ...]
+
+    def get(self, entry_id: str) -> KbEntry | None:
+        for entry in self.entries:
+            if entry.id == entry_id:
+                return entry
+        return None
+
+
+def normalize(text: str) -> str:
+    return _PUNCT.sub("", (text or "").lower())
+
+
+def bigrams(text: str) -> set[str]:
+    if len(text) < 2:
+        return {text} if text else set()
+    return {text[i : i + 2] for i in range(len(text) - 1)}
+
+
+def _build(raw: dict) -> KnowledgeBase:
+    entries: List[KbEntry] = []
+    for item in raw.get("entries") or []:
+        entries.append(
+            KbEntry(
+                id=str(item["id"]),
+                title=str(item.get("title") or ""),
+                body=str(item.get("body") or ""),
+                domains=tuple(str(d) for d in item.get("domains") or ()),
+                keywords=tuple(str(k) for k in item.get("keywords") or ()),
+                source=str(item.get("source") or ""),
+            )
+        )
+    return KnowledgeBase(
+        version=str(raw.get("version") or "unknown"),
+        updated_at=str(raw.get("updatedAt") or ""),
+        entries=tuple(entries),
+    )
+
+
+@lru_cache(maxsize=1)
+def load_kb(path: str | None = None) -> KnowledgeBase:
+    target = Path(path) if path else KB_PATH
+    raw = json.loads(target.read_text(encoding="utf-8"))
+    return _build(raw)
+
+
+def clear_cache() -> None:
+    """测试用：改过知识库文件后重新加载。"""
+    load_kb.cache_clear()
+
+
+def score_entry(question_norm: str, question_bi: set[str], entry: KbEntry) -> float:
+    score = 0.0
+    for kw in entry.keywords:
+        key = normalize(kw)
+        if key and key in question_norm:
+            extra = min(_W_KEYWORD_LEN * max(0, len(key) - 2), _W_KEYWORD_LEN_CAP)
+            score += _W_KEYWORD + extra
+
+    title_norm = normalize(entry.title)
+    title_bi = bigrams(title_norm)
+    body_bi = bigrams(normalize(entry.body))
+
+    if title_bi:
+        # 同样按长度归一：否则"是什么意思"这类通用片段会把所有条目一起抬分
+        score += _W_TITLE_BIGRAM * len(question_bi & title_bi) / math.sqrt(len(title_bi))
+    if body_bi:
+        # 除以 sqrt(长度) 抑制长条目天然占优
+        score += _W_BODY_BIGRAM * len(question_bi & body_bi) / math.sqrt(len(body_bi))
+    return round(score, 3)
+
+
+def rank(question: str, kb: KnowledgeBase | None = None) -> List[Hit]:
+    """全部有分（>0）的条目按分数降序；不抛异常，空问题返回空列表。"""
+    kb = kb or load_kb()
+    q_norm = normalize(question)
+    if not q_norm:
+        return []
+    q_bi = bigrams(q_norm)
+
+    scored: List[Hit] = []
+    for entry in kb.entries:
+        score = score_entry(q_norm, q_bi, entry)
+        if score > 0:
+            scored.append(Hit(entry=entry, score=score))
+    scored.sort(key=lambda h: (-h.score, h.entry.id))
+    return scored
+
+
+def select_hits(scored: Sequence[Hit], top_k: int = TOP_K) -> List[Hit]:
+    """取相对占优的几条：低于绝对门槛或低于最高分一半的都丢掉。"""
+    if not scored:
+        return []
+    best = scored[0].score
+    threshold = max(MIN_SCORE, best * 0.5)
+    return [hit for hit in scored if hit.score >= threshold][:top_k]
+
+
+def search(question: str, kb: KnowledgeBase | None = None, top_k: int = TOP_K) -> List[Hit]:
+    """返回按分数降序的命中条目；没有可靠命中时返回空列表。"""
+    return select_hits(rank(question, kb), top_k)
+
+
+def retrieved_numbers(hits: Sequence[Hit]) -> set[str]:
+    """命中条目里出现过的数字集合：输出后置校验的数值白名单。
+
+    只认阿拉伯数字：模型若把"3 天"写成"三天"，会被关键词黑名单/人工兜底挡住，
+    这里不做中文数字归一，避免把"一单"这类量词误判成数字。
+    """
+    numbers: set[str] = set()
+    for hit in hits:
+        text = f"{hit.entry.title}{hit.entry.body}"
+        numbers.update(re.findall(r"\d+(?:\.\d+)?", text))
+    return numbers
+
+
+def entry_ids(hits: Iterable[Hit]) -> List[str]:
+    return [hit.entry.id for hit in hits]

@@ -1,0 +1,152 @@
+/* 站内 AI 答疑框：同域调用 /api/chat/messages，不依赖任何第三方脚本 */
+(function () {
+  'use strict';
+
+  var root = document.getElementById('aiChat');
+  if (!root) return;
+
+  var endpoint = root.getAttribute('data-endpoint') || '/api/chat/messages';
+  var campaignId = root.getAttribute('data-campaign') || '';
+  var greeting = root.getAttribute('data-greeting') || '';
+  var storageKey = 'growth_chat_conv:' + (campaignId || 'default');
+
+  var toggle = document.getElementById('aiChatToggle');
+  var panel = document.getElementById('aiChatPanel');
+  var closeBtn = document.getElementById('aiChatClose');
+  var log = document.getElementById('aiChatLog');
+  var quick = document.getElementById('aiChatQuick');
+  var form = document.getElementById('aiChatForm');
+  var input = document.getElementById('aiChatInput');
+  var sendBtn = document.getElementById('aiChatSend');
+  var pending = false;
+  var greeted = false;
+
+  function readConversationId() {
+    try { return window.localStorage.getItem(storageKey) || ''; } catch (e) { return ''; }
+  }
+
+  function saveConversationId(id) {
+    if (!id) return;
+    try { window.localStorage.setItem(storageKey, id); } catch (e) { /* 隐私模式忽略 */ }
+  }
+
+  function scrollToBottom() {
+    log.scrollTop = log.scrollHeight;
+  }
+
+  function addBubble(text, who) {
+    var el = document.createElement('div');
+    el.className = 'ai-bubble ai-bubble-' + who;
+    el.textContent = text;
+    log.appendChild(el);
+    scrollToBottom();
+    return el;
+  }
+
+  function addHandoff() {
+    var wrap = document.createElement('div');
+    wrap.className = 'ai-handoff';
+    var tip = document.createElement('span');
+    tip.textContent = '需要人工跟进？';
+    var btn = document.createElement('button');
+    btn.type = 'button';
+    btn.textContent = '转人工';
+    btn.addEventListener('click', function () {
+      closePanel();
+      var phone = document.querySelector('input[name="phone"]');
+      if (phone) {
+        phone.focus();
+        phone.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    });
+    wrap.appendChild(tip);
+    wrap.appendChild(btn);
+    log.appendChild(wrap);
+    scrollToBottom();
+  }
+
+  function openPanel() {
+    panel.hidden = false;
+    toggle.setAttribute('aria-expanded', 'true');
+    toggle.classList.add('is-open');
+    if (!greeted) {
+      addBubble(greeting, 'bot');
+      greeted = true;
+    }
+    input.focus();
+  }
+
+  function closePanel() {
+    panel.hidden = true;
+    toggle.setAttribute('aria-expanded', 'false');
+    toggle.classList.remove('is-open');
+  }
+
+  function setPending(value) {
+    pending = value;
+    sendBtn.disabled = value;
+    input.disabled = value;
+  }
+
+  function send(question) {
+    var text = (question || '').trim();
+    if (!text || pending) return;
+    addBubble(text, 'user');
+    input.value = '';
+    setPending(true);
+    addBubble('正在查询…', 'bot');
+    var placeholder = log.lastChild;
+
+    fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        conversationId: readConversationId(),
+        campaignId: campaignId,
+        message: text
+      })
+    })
+      .then(function (resp) {
+        return resp.json().then(function (body) { return { status: resp.status, body: body }; });
+      })
+      .then(function (res) {
+        var data = (res.body && res.body.data) || {};
+        if (res.status === 429) {
+          var wait = data.retryAfter ? data.retryAfter + ' 秒后再试' : '请稍后再试';
+          placeholder.textContent = '提问太频繁，' + wait + '。';
+          return;
+        }
+        if (!res.body || res.body.code !== 0) {
+          placeholder.textContent = '系统繁忙，请稍后再试，也可以在下方表单留下手机号。';
+          return;
+        }
+        saveConversationId(data.conversationId);
+        placeholder.textContent = data.reply || '这个问题我暂时没有可靠依据回答。';
+        scrollToBottom();
+        if (data.handoff) addHandoff();
+      })
+      .catch(function () {
+        placeholder.textContent = '网络异常，请稍后再试，也可以在下方表单留下手机号。';
+      })
+      .then(function () {
+        setPending(false);
+      });
+  }
+
+  toggle.addEventListener('click', function () {
+    if (panel.hidden) openPanel(); else closePanel();
+  });
+  closeBtn.addEventListener('click', closePanel);
+
+  quick.addEventListener('click', function (event) {
+    var target = event.target;
+    if (!target || !target.getAttribute) return;
+    var q = target.getAttribute('data-q');
+    if (q) send(q);
+  });
+
+  form.addEventListener('submit', function (event) {
+    event.preventDefault();
+    send(input.value);
+  });
+})();

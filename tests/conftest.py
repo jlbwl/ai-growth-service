@@ -26,6 +26,17 @@ os.environ["WECOM_MODE"] = "none"
 os.environ["WECOM_TOKEN"] = ""
 os.environ["WECOM_AES_KEY"] = ""
 os.environ["PUBLIC_BASE_PATH"] = ""
+# 答疑默认走演示模式：测试必须确定性，不能被开发者本地 .env 里的真实密钥影响
+os.environ["LLM_ENABLED"] = "false"
+os.environ["DASHSCOPE_API_KEY"] = ""
+os.environ["LLM_MODEL"] = "qwen-plus"
+os.environ["AI_RL_CONV_PER_MIN"] = "6"
+os.environ["AI_RL_CONV_PER_HOUR"] = "30"
+os.environ["AI_RL_CONV_PER_DAY"] = "60"
+os.environ["AI_RL_IP_PER_MIN"] = "20"
+os.environ["AI_RL_IP_PER_HOUR"] = "120"
+os.environ["AI_RL_IP_PER_DAY"] = "300"
+os.environ["AI_DAILY_QUERY_CAP"] = "2000"
 
 from app.core.config import get_settings  # noqa: E402
 
@@ -50,16 +61,103 @@ def _prepare_db() -> Generator[None, None, None]:
 
 @pytest.fixture(autouse=True)
 def _clean_tables(_prepare_db: None) -> Generator[None, None, None]:
-    from app.db.models import Conversation, InboundEvent, Lead, Message, OutboxEvent, PullCursor
+    from app.db.models import (
+        AiTrace,
+        Conversation,
+        HumanTask,
+        InboundEvent,
+        Lead,
+        Message,
+        OutboxEvent,
+        PullCursor,
+    )
 
     session = dbs.get_session_factory()()
     try:
-        for model in (Message, Conversation, Lead, OutboxEvent, PullCursor, InboundEvent):
+        for model in (
+            HumanTask,
+            AiTrace,
+            Message,
+            Conversation,
+            Lead,
+            OutboxEvent,
+            PullCursor,
+            InboundEvent,
+        ):
             session.query(model).delete()
         session.commit()
     finally:
         session.close()
     yield
+
+
+@pytest.fixture(autouse=True)
+def _reset_ai_state() -> Generator[None, None, None]:
+    """每个用例前后都清空限流计数并重读配置：阈值用例之间不能互相污染。"""
+    from app.core.config import get_settings
+    from app.services.ai_chat import reset_limiter
+
+    get_settings.cache_clear()
+    reset_limiter()
+    yield
+    get_settings.cache_clear()
+    reset_limiter()
+
+
+QA_DATA_DIR = pathlib.Path(__file__).resolve().parent / "data"
+
+
+def load_qa(filename: str) -> list[Dict[str, Any]]:
+    path = QA_DATA_DIR / filename
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+class StubModel:
+    """可编程的假模型：验证编排/校验路径，不依赖网络与真实模型。"""
+
+    name = "stub-qwen"
+
+    def __init__(self, answer: str = "请先在用户端用手机号登录完成注册，首次注册会自动创建团队与收款卡。",
+                 error: Exception | None = None) -> None:
+        self.answer = answer
+        self.error = error
+        self.calls: list[tuple[str, str]] = []
+
+    def complete(self, system_prompt: str, user_prompt: str) -> str:
+        self.calls.append((system_prompt, user_prompt))
+        if self.error is not None:
+            raise self.error
+        return self.answer
+
+
+@pytest.fixture()
+def stub_model() -> StubModel:
+    return StubModel()
+
+
+@pytest.fixture()
+def live_llm(monkeypatch) -> Generator[None, None, None]:
+    """切成"真实模型可用"的分支：只用假模型，不会真的发出网络请求。"""
+    monkeypatch.setenv("LLM_ENABLED", "true")
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key")
+    from app.core.config import get_settings
+
+    get_settings.cache_clear()
+    yield
+
+
+def override_chat_model(model: Any) -> None:
+    from app.main import app
+    from app.services.llm_client import get_chat_model
+
+    app.dependency_overrides[get_chat_model] = lambda: model
+
+
+def clear_chat_model() -> None:
+    from app.main import app
+    from app.services.llm_client import get_chat_model
+
+    app.dependency_overrides.pop(get_chat_model, None)
 
 
 @pytest.fixture()

@@ -38,6 +38,38 @@
       <p class="tiny">我们仅收集手机号用于联系与开户，不会索取身份证、银行卡或密码。</p>
     {% endif %}
   </main>
+
+  <div class="ai-chat" id="aiChat"
+       data-endpoint="{{ base_path }}/api/chat/messages"
+       data-campaign="{{ campaign_id }}"
+       data-mode="{{ chat_mode }}"
+       data-greeting="{{ chat_greeting }}">
+    <button type="button" class="ai-chat-toggle" id="aiChatToggle" aria-expanded="false"
+            aria-controls="aiChatPanel">流程答疑</button>
+    <section class="ai-chat-panel" id="aiChatPanel" hidden aria-label="流程答疑">
+      <header class="ai-chat-head">
+        <div>
+          <strong>流程答疑</strong>
+          <p class="ai-chat-badge">{{ chat_badge }}</p>
+        </div>
+        <button type="button" class="ai-chat-close" id="aiChatClose" aria-label="关闭答疑">×</button>
+      </header>
+      <div class="ai-chat-log" id="aiChatLog" role="log" aria-live="polite"></div>
+      <div class="ai-chat-quick" id="aiChatQuick">
+        {% for q in quick_questions %}
+        <button type="button" class="ai-chip" data-q="{{ q }}">{{ q }}</button>
+        {% endfor %}
+      </div>
+      <form class="ai-chat-form" id="aiChatForm">
+        <input id="aiChatInput" type="text" maxlength="300" autocomplete="off"
+               placeholder="例如：怎么交单？" aria-label="输入问题" />
+        <button type="submit" id="aiChatSend">发送</button>
+      </form>
+      <p class="ai-chat-note">收入、费用、结算时间类问题由人工回复；请勿填写身份证号、银行卡号或验证码。</p>
+    </section>
+  </div>
+
+  <script src="{{ base_path }}/static/chat.js" defer></script>
   <script>
     // 默认不勾选；不勾选则按钮禁用（后端仍会强制校验，前端只是提示）
     (function () {

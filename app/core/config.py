@@ -41,6 +41,35 @@ class Settings(BaseSettings):
     # 反代前缀：Nginx 用 proxy_pass 带尾斜杠已剥掉该前缀，这里只用于生成绝对 URL
     root_path: str = Field("", alias="ROOT_PATH")
 
+    # ---- 站内 AI 答疑（OpenAI 兼容端点，httpx 直连，不引入 SDK）----
+    dashscope_api_key: str = Field("", alias="DASHSCOPE_API_KEY")
+    dashscope_base_url: str = Field(
+        "https://dashscope.aliyuncs.com/compatible-mode/v1", alias="DASHSCOPE_BASE_URL"
+    )
+    llm_model: str = Field("qwen-plus", alias="LLM_MODEL")
+    llm_timeout_ms: int = Field(20000, alias="LLM_TIMEOUT_MS")
+    llm_max_retries: int = Field(2, alias="LLM_MAX_RETRIES")
+    llm_enabled: bool = Field(False, alias="LLM_ENABLED")
+
+    # 限流阈值：会话维度收紧（单人问答节奏），IP 维度放宽（办公室/4G 出口常被多人共享）
+    ai_rl_conv_per_min: int = Field(6, alias="AI_RL_CONV_PER_MIN")
+    ai_rl_conv_per_hour: int = Field(30, alias="AI_RL_CONV_PER_HOUR")
+    ai_rl_conv_per_day: int = Field(60, alias="AI_RL_CONV_PER_DAY")
+    ai_rl_ip_per_min: int = Field(20, alias="AI_RL_IP_PER_MIN")
+    ai_rl_ip_per_hour: int = Field(120, alias="AI_RL_IP_PER_HOUR")
+    ai_rl_ip_per_day: int = Field(300, alias="AI_RL_IP_PER_DAY")
+    # 全站每日问答上限：模型调用是唯一按次计费的外部依赖，需要一道总闸
+    ai_daily_query_cap: int = Field(2000, alias="AI_DAILY_QUERY_CAP")
+
+    @property
+    def llm_ready(self) -> bool:
+        """真实模型可用 = 开关打开且密钥存在；缺一项都退回演示模式。"""
+        return bool(self.llm_enabled and self.dashscope_api_key.strip())
+
+    @property
+    def ai_mode(self) -> str:
+        return "live" if self.llm_ready else "demo"
+
     @property
     def internal_keys(self) -> Dict[str, str]:
         """解析多 key 配置；容忍外层单引号（运维 `source .env` 场景）。"""

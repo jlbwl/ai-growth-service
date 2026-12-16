@@ -45,6 +45,14 @@ class UpstreamRejected(AppError):
         super().__init__(message, code, 400)
 
 
+class RateLimited(AppError):
+    """答疑被限流：带 retry_after 秒数，响应侧同时回 Retry-After 头。"""
+
+    def __init__(self, retry_after: int = 60) -> None:
+        super().__init__("提问太频繁，请稍后再试", 6429, 429)
+        self.retry_after = max(1, int(retry_after))
+
+
 def envelope(code: int = 0, message: str = "ok", data: Any = None) -> Dict[str, Any]:
     import time
 

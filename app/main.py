@@ -14,7 +14,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from app.api import health, leads, wecom
+from app.api import chat, health, leads, wecom
 from app.core.config import get_settings
 from app.core.errors import AppError, envelope
 from app.core.logging import configure_logging
@@ -39,6 +39,7 @@ def create_app() -> FastAPI:
     app.include_router(health.router)
     app.include_router(leads.router)
     app.include_router(wecom.router)
+    app.include_router(chat.router)
     app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="static")
 
     @app.exception_handler(AppError)

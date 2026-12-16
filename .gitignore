@@ -20,6 +20,9 @@ venv/
 data/
 logs/
 *.log
+# 例外：答疑验收题集是测试资产，必须进仓库（上面的 data/ 会误伤）
+!tests/data/
+!tests/data/**
 
 # 编辑器/系统
 .DS_Store

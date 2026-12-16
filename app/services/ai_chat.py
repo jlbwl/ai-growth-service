@@ -1,0 +1,315 @@
+"""站内 AI 答疑编排：四层防线 + 落库 + 可追溯 trace。
+
+一次问答的固定顺序（顺序本身是防线，不可调换）：
+
+1. 限流（会话 + IP + 全站日闸）→ 超限直接 429，不进知识库、不进模型；
+2. 输入规则（越界/注入）→ 命中就**不进模型**，回固定话术 + 打标 + 转人工；
+3. 知识库检索 → 无命中/低置信 → 兜底话术 + 转人工；
+4. System Prompt 硬约束 + 模型作答（仅当 LLM_ENABLED 且有密钥）；
+5. 输出后置校验 → 关键词/正则黑名单 + 数字白名单，任一命中整段替换为兜底；
+6. 落库：会话、双向消息、trace、人工任务；日志只出现 trace/阶段/知识 id/耗时。
+
+演示模式（LLM_ENABLED=false 或缺密钥）：**不调用模型、不拼知识库正文**，只回固定话术
+并给转人工入口——不能凭猜测作答，也不能把知识库正文当成"AI 的回答"绕开校验。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+import time
+import uuid
+from dataclasses import dataclass, field
+from typing import List, Optional
+
+from sqlalchemy.orm import Session
+
+from app.core.clock import now_cn
+from app.core.config import get_settings
+from app.core.errors import InvalidPayload, RateLimited
+from app.core.logging import get_logger, mask_phone
+from app.db.models import AiTrace, Conversation, HumanTask, Message
+from app.services import ai_guard, kb
+from app.services.llm_client import (
+    SYSTEM_PROMPT,
+    ChatModel,
+    LLMError,
+    build_user_prompt,
+)
+from app.services.rate_limit import Decision, Limits, RateLimiter
+
+logger = get_logger(__name__)
+
+CHANNEL = "web"
+MAX_QUESTION_CHARS = 300
+
+# 首屏快捷问题：与知识库域一一对应，让用户第一眼就知道"能问什么"
+QUICK_QUESTIONS = (
+    "怎么注册入驻？",
+    "怎么交单？",
+    "被驳回怎么办？",
+    "要准备哪些材料？",
+    "审核要多久？",
+    "怎么转人工？",
+)
+
+GREETING_LIVE = "你好，我是入驻流程答疑助手。可以问我注册、交单、收单、驳回、材料、审核进度这些流程问题。"
+GREETING_DEMO = "AI 答疑暂未开启，暂时无法回答流程问题；你可以直接留下手机号，我们会安排人工联系你。"
+
+_CN_MOBILE = re.compile(r"1[3-9]\d{9}")
+
+
+def redact_user_text(text: str, limit: int = 500) -> str:
+    """落库/落 trace 前先给手机号打码：业务库不存明文手机号是本项目的硬约束。"""
+    masked = _CN_MOBILE.sub(lambda m: mask_phone(m.group(0)), text or "")
+    return masked[:limit]
+
+
+def new_id(prefix: str) -> str:
+    return f"{prefix}_{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}"
+
+
+@dataclass
+class ChatResult:
+    conversation_id: str
+    trace_id: str
+    reply: str
+    kb_ids: List[str] = field(default_factory=list)
+    handoff: bool = False
+    mode: str = "demo"
+    kb_version: str = ""
+    guard_stage: str = "ok"
+    blocked_reason: str = ""
+    latency_ms: int = 0
+    top_score: float = 0.0
+
+
+def _limiter() -> RateLimiter:
+    return _default_limiter
+
+
+def build_limiter() -> RateLimiter:
+    s = get_settings()
+    return RateLimiter(
+        conversation=Limits(s.ai_rl_conv_per_min, s.ai_rl_conv_per_hour, s.ai_rl_conv_per_day),
+        ip=Limits(s.ai_rl_ip_per_min, s.ai_rl_ip_per_hour, s.ai_rl_ip_per_day),
+        global_daily=s.ai_daily_query_cap,
+    )
+
+
+_default_limiter = build_limiter()
+
+
+def reset_limiter() -> None:
+    """测试用：清空计数并重建（配置可能被 monkeypatch 过）。"""
+    global _default_limiter
+    _default_limiter = build_limiter()
+
+
+def get_rate_limiter() -> RateLimiter:
+    return _limiter()
+
+
+def ip_hash(client_ip: str) -> str:
+    return hashlib.sha256((client_ip or "").encode("utf-8")).hexdigest()[:32]
+
+
+def _touch_conversation(
+    db: Session, conversation_id: str, campaign_id: str, client_ip: str, handoff: bool, when
+) -> Conversation:
+    conv = db.get(Conversation, conversation_id)
+    if conv is None:
+        conv = Conversation(
+            id=conversation_id,
+            channel=CHANNEL,
+            campaign_id=(campaign_id or "")[:64],
+            status="open",
+            client_ip_hash=ip_hash(client_ip),
+            created_at=when,
+        )
+        db.add(conv)
+    conv.last_message_at = when
+    if handoff and conv.handoff_at is None:
+        conv.handoff_at = when
+        conv.status = "handoff"
+    return conv
+
+
+def _store_message(
+    db: Session, conversation_id: str, direction: str, content: str, trace_id: str, when
+) -> Message:
+    message = Message(
+        id=new_id("msg"),
+        conversation_id=conversation_id,
+        channel=CHANNEL,
+        direction=direction,
+        provider_msg_id=f"{CHANNEL}:{direction}:{uuid.uuid4().hex}",
+        content=content,
+        occurred_at=when,
+        trace_id=trace_id,
+        created_at=when,
+    )
+    db.add(message)
+    return message
+
+
+def answer_question(
+    db: Session,
+    *,
+    question: str,
+    conversation_id: str = "",
+    campaign_id: str = "",
+    client_ip: str = "",
+    model: Optional[ChatModel] = None,
+    limiter: Optional[RateLimiter] = None,
+) -> ChatResult:
+    text = (question or "").strip()
+    if not text:
+        raise InvalidPayload("请输入问题")
+    if len(text) > MAX_QUESTION_CHARS:
+        raise InvalidPayload(f"问题太长了，请控制在 {MAX_QUESTION_CHARS} 字以内")
+
+    settings = get_settings()
+    mode = settings.ai_mode
+    conv_id = conversation_id.strip() or new_id("conv")
+    # 会话 id 由前端持有：换网络/被猜到时不沿用别人的会话，避免把消息塞进他人上下文
+    if conversation_id.strip():
+        existing = db.get(Conversation, conv_id)
+        if existing is not None and existing.client_ip_hash not in ("", ip_hash(client_ip)):
+            conv_id = new_id("conv")
+
+    limiter = limiter or _limiter()
+    decision: Decision = limiter.hit(conv_id, client_ip)
+    if not decision.allowed:
+        logger.warning("[ai] 限流 scope=%s", decision.scope.split(":")[0] or decision.scope)
+        raise RateLimited(decision.retry_after)
+
+    started = time.monotonic()
+    trace_id = new_id("tr")
+    when = now_cn()
+    kb_data = kb.load_kb()
+    question_redacted = redact_user_text(text, limit=200)
+
+    reply = ""
+    stage = "ok"
+    reason = ""
+    handoff = False
+    kb_ids: List[str] = []
+    top_score = 0.0
+    model_name = (getattr(model, "name", "") or settings.llm_model) if mode == "live" else ""
+
+    # ---- 第 1 层：输入规则 ----
+    verdict = ai_guard.scan_input(text)
+    if verdict.blocked:
+        stage = "input_blocked"
+        reason = verdict.reason
+        reply = ai_guard.block_reply(verdict.category)
+        handoff = True
+    else:
+        # 先检索：即便演示模式也要落"本可命中哪些条目"，方便后续灰度时评估召回
+        ranked = kb.rank(text, kb_data)
+        top_score = ranked[0].score if ranked else 0.0
+        hits = kb.select_hits(ranked)
+        kb_ids = kb.entry_ids(hits)
+
+        if mode != "live" or model is None:
+            # ---- 演示模式：不调模型、不拼知识库正文 ----
+            stage = "demo"
+            reason = "llm_disabled"
+            reply = ai_guard.DEMO_REPLY
+            handoff = True
+        elif not hits:
+            # ---- 第 2 层：召回为空/低置信直接兜底 ----
+            stage = "no_recall" if not ranked else "low_confidence"
+            reason = stage
+            reply = ai_guard.FALLBACK_REPLY
+            handoff = True
+        else:
+            entries = [(hit.entry.id, hit.entry.title, hit.entry.body) for hit in hits]
+            allowed = ai_guard.allowed_numbers(
+                [f"{hit.entry.title}{hit.entry.body}" for hit in hits]
+            )
+            try:
+                raw_answer = model.complete(SYSTEM_PROMPT, build_user_prompt(text, entries))
+            except LLMError as exc:
+                stage = "llm_error"
+                reason = str(exc)[:64]
+                reply = ai_guard.FALLBACK_REPLY
+                handoff = True
+            else:
+                # ---- 第 3 层：输出后置校验 ----
+                checked = ai_guard.check_output(raw_answer, allowed)
+                if checked.ok:
+                    reply = raw_answer.strip()
+                    stage = "ok"
+                else:
+                    stage = "output_invalid"
+                    reason = checked.reason
+                    reply = ai_guard.FALLBACK_REPLY
+                    handoff = True
+
+    latency_ms = int((time.monotonic() - started) * 1000)
+
+    # ---- 第 4 层：落库（会话/消息/trace/人工任务）----
+    conv = _touch_conversation(db, conv_id, campaign_id, client_ip, handoff, when)
+    inbound = _store_message(db, conv_id, "inbound", redact_user_text(text), trace_id, when)
+    _store_message(db, conv_id, "outbound", reply, trace_id, when)
+
+    db.add(
+        AiTrace(
+            trace_id=trace_id,
+            conversation_id=conv_id,
+            message_id=inbound.id,
+            question_redacted=question_redacted,
+            kb_ids=kb_ids,
+            top_score=top_score,
+            guard_stage=stage,
+            blocked_reason=reason,
+            handoff=handoff,
+            latency_ms=latency_ms,
+            model=model_name,
+            mode=mode,
+            created_at=when,
+        )
+    )
+    if handoff:
+        db.add(
+            HumanTask(
+                id=new_id("task"),
+                conversation_id=conv_id,
+                trace_id=trace_id,
+                reason=reason or stage,
+                question_redacted=question_redacted,
+                status="pending",
+                created_at=when,
+                updated_at=when,
+            )
+        )
+    db.commit()
+
+    # 日志只记 trace 与判定结果：问题原文（可能含手机号）不进日志
+    logger.info(
+        "[ai] trace=%s conv=%s stage=%s reason=%s kb=%s handoff=%s ms=%d model=%s mode=%s",
+        trace_id,
+        conv_id,
+        stage,
+        reason,
+        ",".join(kb_ids) or "-",
+        handoff,
+        latency_ms,
+        model_name or "-",
+        mode,
+    )
+    return ChatResult(
+        conversation_id=conv.id,
+        trace_id=trace_id,
+        reply=reply,
+        kb_ids=kb_ids,
+        handoff=handoff,
+        mode=mode,
+        kb_version=kb_data.version,
+        guard_stage=stage,
+        blocked_reason=reason,
+        latency_ms=latency_ms,
+        top_score=top_score,
+    )

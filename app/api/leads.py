@@ -32,6 +32,7 @@ from app.core.signing import (
     resolve_sign,
 )
 from app.db.session import get_db
+from app.services.ai_chat import GREETING_DEMO, GREETING_LIVE, QUICK_QUESTIONS
 from app.services.leads import ConsentInput, create_lead
 from app.services.promo_client import PromoClient
 
@@ -90,6 +91,7 @@ def _render(request: Request, campaign_id: str, channel: str, *, error: str = ""
             request_id: str = "", status_code: int = 200, sig: str = "", exp: str = "") -> HTMLResponse:
     # 必须用 (request, name, context) 新签名：Starlette 1.x 已移除旧的 (name, context) 形式，
     # 传旧签名时第一个参数被当成 request、context 被当成模板名，运行期报 unhashable type: 'dict'
+    chat_mode = get_settings().ai_mode
     return templates.TemplateResponse(
         request,
         "lead_form.html",
@@ -104,6 +106,11 @@ def _render(request: Request, campaign_id: str, channel: str, *, error: str = ""
             "success": success,
             "sig": sig,
             "exp": exp,
+            # 答疑框：模式在服务端定，前端只负责渲染，不暴露任何密钥
+            "chat_mode": chat_mode,
+            "chat_badge": "AI 在线" if chat_mode == "live" else "演示模式：AI 暂未开启，可转人工",
+            "chat_greeting": GREETING_LIVE if chat_mode == "live" else GREETING_DEMO,
+            "quick_questions": QUICK_QUESTIONS,
         },
         status_code=status_code,
     )

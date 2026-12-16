@@ -17,6 +17,7 @@ from sqlalchemy import (
     BigInteger,
     Boolean,
     DateTime,
+    Float,
     ForeignKey,
     Integer,
     String,
@@ -48,6 +49,10 @@ class Conversation(Base):
     status: Mapped[str] = mapped_column(String(24), nullable=False, default="open")
     lead_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
     last_message_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    # 站内 AI 答疑：会话来自页面（web），转人工时间单独记，便于运营挑出待接手的会话
+    handoff_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    # 来源 IP 的不可逆摘要（只做风控复核，不存原始 IP）
+    client_ip_hash: Mapped[str] = mapped_column(String(32), nullable=False, default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow, onupdate=utcnow)
 
@@ -69,6 +74,8 @@ class Message(Base):
     content: Mapped[str] = mapped_column(Text, nullable=False, default="")
     occurred_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow)
     raw_payload: Mapped[Optional[Any]] = mapped_column(JSON, nullable=True)
+    # AI 答疑的可追溯键：一次问答一个 trace，入站与出站消息共用同一个值
+    trace_id: Mapped[Optional[str]] = mapped_column(String(48), nullable=True, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow)
 
 
@@ -168,3 +175,47 @@ class InboundEvent(Base):
     occurred_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     payload: Mapped[Optional[Any]] = mapped_column(JSON, nullable=True)
     received_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow)
+
+
+class AiTrace(Base):
+    """一次 AI 问答的可追溯记录（问题、命中知识条目、校验结果、是否转人工、耗时、模型）。
+
+    为什么不只落 messages：messages 是"用户看到的内容"，而这里要回答的是
+    "系统为什么这么答"——命中哪条知识、第几层防线拦下的、用的哪个模型。
+    问题原文会先把手机号等 PII 打码再落库，日志里一律不出现原文。
+    """
+
+    __tablename__ = "ai_traces"
+
+    trace_id: Mapped[str] = mapped_column(String(48), primary_key=True)
+    conversation_id: Mapped[str] = mapped_column(String(48), nullable=False, index=True)
+    message_id: Mapped[str] = mapped_column(String(48), nullable=False, default="")
+    question_redacted: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    # 命中/引用的知识条目 id，按分数排序；空数组表示未召回
+    kb_ids: Mapped[Optional[Any]] = mapped_column(JSON, nullable=True)
+    top_score: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    # ok / demo / input_blocked / no_recall / low_confidence / output_invalid / llm_error
+    guard_stage: Mapped[str] = mapped_column(String(24), nullable=False, default="ok")
+    blocked_reason: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    handoff: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    latency_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    model: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    # live（真实模型）/ demo（未开启，固定话术）
+    mode: Mapped[str] = mapped_column(String(12), nullable=False, default="demo")
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow)
+
+
+class HumanTask(Base):
+    """转人工任务：AI 答不了/不该答的问题进这里，由运营接手。"""
+
+    __tablename__ = "human_tasks"
+
+    id: Mapped[str] = mapped_column(String(48), primary_key=True)
+    conversation_id: Mapped[str] = mapped_column(String(48), nullable=False, index=True)
+    trace_id: Mapped[str] = mapped_column(String(48), nullable=False, default="", index=True)
+    # input:commission / no_recall / output_invalid / llm_error ...
+    reason: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    question_redacted: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending", index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow, onupdate=utcnow)
