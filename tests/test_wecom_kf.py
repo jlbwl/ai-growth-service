@@ -686,3 +686,64 @@ def test_internal_send_rejects_empty_text(client, kf_settings, kf_stub) -> None:
     resp = client.post("/internal/v1/kf/messages", content=body, headers=headers)
     assert resp.status_code == 400
     assert resp.json()["code"] == 6006
+
+
+# ---------------------------------------------------------------- 结束会话 / 新会话
+def test_close_keyword_ends_session_even_in_handoff(client, kf_settings, kf_stub) -> None:
+    """人工接管中（本地 handoff）客户发「结束咨询」也要能结束并清上下文。"""
+    from app.services import ai_guard
+
+    session, conv_id, _ = _seed_handoff([(30, 3)])
+    session.close()
+
+    resp = _post_event(client, kf_stub, [_text_item("kf-close-1", "结束咨询")])
+    assert resp.status_code == 200
+
+    assert kf_stub.trans == [(EXTERNAL, OPEN_KFID, 4, "")]
+    assert ai_guard.CLOSE_REPLY in [content for _, _, content in kf_stub.sent]
+
+    check = get_session_factory()()
+    try:
+        row = check.get(wecom_models.WeComKfInbound, "kf-close-1")
+        assert row is not None and row.status == "done" and row.error.startswith("closed:")
+        conv = check.get(Conversation, conv_id)
+        assert conv.status == "open" and conv.handoff_at is None
+        assert conv.context_reset_at is not None
+    finally:
+        check.close()
+
+
+def test_ended_service_state_starts_new_conversation(
+    client, kf_settings, kf_stub, monkeypatch, live_llm
+) -> None:
+    """企微侧 state=4（人工在工作台点了结束）时，下一条消息必须开新会话、不带旧历史。"""
+
+    session, conv_id, _ = _seed_handoff([(30, 3)])
+    session.close()
+
+    kf_stub.state = 4
+    stub_model = StubModel(answer="那就先在用户端注册哈。")
+    monkeypatch.setattr(wecom_kf_flow, "get_chat_model", lambda: stub_model)
+
+    resp = _post_event(client, kf_stub, [_text_item("kf-new-1", "怎么注册")])
+    assert resp.status_code == 200
+
+    check = get_session_factory()()
+    try:
+        row = check.get(wecom_models.WeComKfInbound, "kf-new-1")
+        assert row is not None and row.status == "done"
+        new_id = row.conversation_id
+        assert new_id != conv_id  # 换了会话 id
+        new_conv = check.get(Conversation, new_id)
+        assert new_conv is not None and new_conv.status == "open"
+        # 新会话里只有本轮的消息，没有上一轮的内容
+        contents = [
+            m.content
+            for m in check.query(Message).filter(Message.conversation_id == new_id).all()
+        ]
+        assert "x" not in contents
+        # 送给模型的历史为空
+        assert stub_model.calls and stub_model.calls[0][2] == []
+    finally:
+        check.close()
+    assert len(kf_stub.sent) == 1  # 只发了一次回复，欢迎语不重复

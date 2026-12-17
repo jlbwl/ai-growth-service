@@ -30,6 +30,7 @@ from app.core.errors import InvalidPayload, RateLimited
 from app.core.logging import get_logger, mask_phone
 from app.db.models import AiTrace, Conversation, HumanTask, Message
 from app.services import ai_guard, kb, kb_store
+from app.services.conversation_state import reset_conversation_to_ai
 from app.services.llm_client import (
     SYSTEM_PROMPT,
     ChatModel,
@@ -192,10 +193,14 @@ def recent_history(
     只认本会话 + 本渠道：站内（web）与微信客服（wecom_kf）各取各的，
     同一个客户在两个渠道的上下文不能互相串。当前这条问题还没落库，不会被带进来。
     """
-    rows = (
-        db.query(Message)
-        .filter(Message.conversation_id == conv_id, Message.channel == channel)
-        .order_by(
+    rows = db.query(Message).filter(Message.conversation_id == conv_id, Message.channel == channel)
+    conv = db.get(Conversation, conv_id)
+    if conv is not None and conv.context_reset_at is not None:
+        # 结束咨询后旧消息仍在库里（审计要留痕），但不能再喂给模型。
+        # 用严格大于：结束那一轮本身的问答与分界时刻是同一时间戳，必须一起排除。
+        rows = rows.filter(Message.occurred_at > conv.context_reset_at)
+    message_rows = (
+        rows.order_by(
             Message.occurred_at.desc(),
             # 同一时刻存的问与答：倒序取时让 outbound 排在前面，反转后才是 user→assistant
             Message.direction.desc(),
@@ -205,7 +210,7 @@ def recent_history(
         .all()
     )
     history: List[tuple[str, str]] = []
-    for row in reversed(rows):
+    for row in reversed(message_rows):
         content = (row.content or "").strip()
         if not content:
             continue
@@ -313,6 +318,10 @@ def answer_question(
             reason = checked.reason
             reply = ai_guard.FALLBACK_REPLY
             handoff = True
+    elif ai_guard.is_close_request(text):
+        # ---- 客户明确要结束：回确认话术，清空上下文（不检索、不调模型、不转人工） ----
+        stage = "closed"
+        reply = ai_guard.CLOSE_REPLY
     else:
         # 有上下文的指代/确认短句不当作独立问题：不检索知识库，直接交给模型结合历史。
         continuation = bool(history) and ai_guard.is_contextual_short(text)
@@ -430,6 +439,10 @@ def answer_question(
             )
         )
     db.commit()
+
+    if stage == "closed":
+        # 站内没有外部状态机：走同一条重置路径（清上下文 + 回到 AI 初态）
+        reset_conversation_to_ai(db, conv, None, reason="web_close_keyword", now=when)
 
     # 日志只记 trace 与判定结果：问题原文（可能含手机号）不进日志
     logger.info(

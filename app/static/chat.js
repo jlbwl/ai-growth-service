@@ -188,6 +188,33 @@
   });
   closeBtn.addEventListener('click', closePanel);
 
+  // 结束咨询：清空服务端上下文 + 本地回到 AI 初态（不删日志，只换新会话 id）
+  var endBtn = document.getElementById('aiChatEnd');
+  var closeEndpoint = root.getAttribute('data-close-endpoint') || '/api/chat/close';
+
+  function clearConversationId() {
+    try { window.localStorage.removeItem(storageKey); } catch (e) { /* 隐私模式忽略 */ }
+  }
+
+  function endChat() {
+    var convId = readConversationId();
+    clearConversationId();
+    log.textContent = '';
+    greeted = false;
+    addBubble(greeting, 'bot');
+    greeted = true;
+    addBubble('已结束本次咨询哈，有新问题随时问我。', 'bot');
+    if (input) input.focus();
+    if (!convId) return;
+    fetch(closeEndpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ conversationId: convId, campaignId: campaignId })
+    }).catch(function () { /* 网络失败也只影响服务端清理，本地已重置 */ });
+  }
+
+  if (endBtn) endBtn.addEventListener('click', endChat);
+
   quick.addEventListener('click', function (event) {
     var target = event.target;
     if (!target || !target.getAttribute) return;

@@ -36,6 +36,7 @@ from app.core.logging import get_logger
 from app.core.wecom_crypto import WeComCrypto, WeComCryptoError
 from app.db.models import Conversation, HumanTask, Message
 from app.db.wecom_models import WeComKfCursor, WeComKfInbound
+from app.services import ai_guard
 from app.services.ai_chat import (
     GREETING_DEMO,
     GREETING_LIVE,
@@ -43,6 +44,10 @@ from app.services.ai_chat import (
     ip_hash,
     new_id,
     redact_user_text,
+)
+from app.services.conversation_state import (
+    SERVICE_STATE_ENDED,
+    reset_conversation_to_ai,
 )
 from app.services.llm_client import ChatModel, get_chat_model
 from app.services.wecom_kf_client import WeComKfClient, WeComKfError
@@ -63,13 +68,10 @@ SERVICE_STATE_UNTREATED = 0  # 未处理：新会话，允许 send_msg
 SERVICE_STATE_ASSISTANT = 1  # 由智能助手接待：允许 send_msg
 SERVICE_STATE_QUEUED = 2  # 待接入池排队中：不允许 send_msg，只能转指定接待人员
 SERVICE_STATE_HUMAN = 3  # 由人工接待：不允许 send_msg（可转接/结束会话）
-SERVICE_STATE_ENDED = 4  # 已结束/未开始：不允许 API 变更，客户再发消息回到 0
 SERVICE_STATE_UNKNOWN = -1  # 查询失败：不因此拦消息，靠 95018 兜底
 
 # send_msg 在 state=2/3 时返回的 errcode（官方错误码表未收录，实测返回）
 ERRCODE_SESSION_STATUS_INVALID = 95018
-# trans 目标状态不被当前状态允许（实测 3→2 返回该码）
-ERRCODE_TRANS_NOT_ALLOWED = 95016
 
 # _safe_send 的三种结果
 SEND_OK = "ok"
@@ -119,6 +121,20 @@ def conversation_id(open_kfid: str, external_userid: str) -> str:
     """同一客服账号下的同一客户固定一个会话，重启/重推都不会裂成多条。"""
     digest = hashlib.sha256(f"{open_kfid}|{external_userid}".encode()).hexdigest()[:24]
     return f"conv_kf_{digest}"
+
+
+def _next_conversation_id(db: Session, base: str) -> str:
+    """同一客户的下一次会话：`base`、`base_1`、`base_2`…
+
+    旧会话不删（审计要留），新会话换一个 id，因此天然不会把上一轮的
+    消息带进 `recent_history()`。
+    """
+    if db.get(Conversation, base) is None:
+        return base
+    index = 1
+    while db.get(Conversation, f"{base}_{index}") is not None:
+        index += 1
+    return f"{base}_{index}"
 
 
 def _pseudo_ip(external_userid: str) -> str:
@@ -305,6 +321,23 @@ def _handle_row(
         # 接待人员/系统回执：只留队列记录，不回复也不入会话内容
         return _mark(db, row, "skipped", "not_customer")
 
+    if row.msgtype == "text" and ai_guard.is_close_request(row.content):
+        # 客户主动结束：人工接待中（本地 handoff / state=3）也必须能结束，
+        # 所以这条判断放在 handoff 与状态守卫之前。
+        return _handle_close_request(db, client, row, conv, when)
+
+    if state == SERVICE_STATE_ENDED and row.msgtype in ("text", "image", "voice", "file"):
+        # 企微侧会话已结束（人工在工作台点了「结束会话」，我们没有对应事件可收）：
+        # 下一条客户消息按**全新会话**处理，绝不复用旧的 handoff/上下文。
+        fresh_id = _next_conversation_id(db, conv_id)
+        if fresh_id != conv_id:
+            logger.info("[kf] 会话已结束，按新会话处理 old=%s new=%s", conv_id, fresh_id)
+            conv_id = fresh_id
+            row.conversation_id = conv_id
+            conv = _ensure_conversation(
+                db, conv_id, row.open_kfid, row.external_userid, when
+            )
+
     if conv.status == "handoff":
         _store_message(db, conv_id, "inbound", row.content, f"{CHANNEL}:{row.msgid}", when)
         db.commit()
@@ -326,6 +359,27 @@ def _handle_row(
         _safe_trans_to_human(client, row)
         return _mark(db, row, "done")
     return _handle_text(db, client, row, conv, model)
+
+
+def _handle_close_request(
+    db: Session, client: WeComKfClient, row: WeComKfInbound, conv: Conversation, when: datetime
+) -> str:
+    """客户发「结束咨询」：回一句确认 + 结束企微会话（trans 4）+ 清空上下文。"""
+    _store_message(db, conv.id, "inbound", row.content, f"{CHANNEL}:{row.msgid}", when)
+    db.commit()
+    outcome = _safe_send(client, row, ai_guard.CLOSE_REPLY)
+    _store_message(
+        db, conv.id, "outbound", ai_guard.CLOSE_REPLY, f"{CHANNEL}:close:{row.msgid}", when
+    )
+    db.commit()
+    ended = reset_conversation_to_ai(db, conv, client, reason="kf_close_keyword")
+    # 会话已在人工手里时 send_msg 会被拒（95018），这不是失败：客户要的效果已经达成
+    return _mark(
+        db,
+        row,
+        "done" if outcome != SEND_FAILED else "failed",
+        f"closed:{outcome}:kf_ended={ended}",
+    )
 
 
 def _handle_event(
@@ -532,22 +586,10 @@ def reclaim_idle_handoffs(
             stats["skipped"] += 1
             continue
 
-        try:
-            client.trans_service_state(
-                external_userid, open_kfid, SERVICE_STATE_ENDED
-            )
-        except WeComKfError as exc:
-            # 95016 = 当前状态不允许转换：会话已经被结束过（如人工手动结束、上次回转已生效），
-            # 视为"已是结束态"，继续把本地会话交还 AI，避免本地永久卡在 handoff。
-            if exc.errcode != ERRCODE_TRANS_NOT_ALLOWED:
-                logger.warning("[kf] 人工超时回转失败 conv=%s err=%s", conv.id, str(exc)[:80])
-                stats["failed"] += 1
-                continue
-            logger.info("[kf] 人工超时回转 conv=%s 已是结束态(95016)，仅同步本地", conv.id)
-
-        conv.status = "open"
-        conv.handoff_at = None
-        db.commit()
+        # 与"手动结束/关键词结束"共用同一条路径：结束企微会话 + 本地交还 AI + 清空上下文
+        if not reset_conversation_to_ai(db, conv, client, reason="idle_timeout", now=now):
+            stats["failed"] += 1
+            continue
         stats["reclaimed"] += 1
         logger.info(
             "[kf] 人工超时回转 conv=%s idle=%ds threshold=%ds trans=4",

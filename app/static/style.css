@@ -91,6 +91,11 @@ body.kb-open .ai-chat-panel { --panel-bottom: calc(8px + env(safe-area-inset-bot
   font-size: 22px; line-height: 1;
   color: #6b7280; background: #f3f4f6; border-radius: 50%; box-shadow: none;
 }
+.ai-chat-end {
+  flex: none; height: 32px; padding: 0 10px; margin-right: 4px;
+  font-size: 12px; line-height: 1; color: #4b5563;
+  background: #f3f4f6; border-radius: 999px; box-shadow: none;
+}
 .ai-chat-log {
   /* min-height:0 是 flex 子项能真正滚动的必要条件，否则长对话会把输入区顶出面板 */
   flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 8px;

@@ -51,6 +51,9 @@ class Conversation(Base):
     last_message_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     # 站内 AI 答疑：会话来自页面（web），转人工时间单独记，便于运营挑出待接手的会话
     handoff_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    # 上下文清空标记：结束咨询/交还 AI 时写入，recent_history 只取该时刻之后的消息，
+    # 这样"清空上下文"不需要删历史消息（keep-alive 与审计都要留痕）
+    context_reset_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     # 来源 IP 的不可逆摘要（只做风控复核，不存原始 IP）
     client_ip_hash: Mapped[str] = mapped_column(String(32), nullable=False, default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow)

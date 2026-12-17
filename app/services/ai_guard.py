@@ -191,6 +191,22 @@ def is_contextual_short(text: str) -> bool:
     return not any(word in raw for word in _BUSINESS_WORDS)
 
 
+# ---------------------------------------------------------------- 结束会话
+# 只收"明确要结束"的说法；"怎么结束会话"这类是在问流程，不是要结束，用整句匹配规避。
+CLOSE_REQUEST_PATTERN = re.compile(
+    r"^(结束咨询|结束会话|结束对话|退出会话|不聊了|不聊啦|不聊了哈|先这样吧|就这样吧|没事了)[哈吧啊呀呢。！!，,~～\s]*$"
+)
+
+CLOSE_REPLY = (
+    "好的，这次咨询就先到这儿哈。后面还有注册、交单或者审核进度的问题，随时回来问我就好。"
+)
+
+
+def is_close_request(text: str) -> bool:
+    """客户是否明确要求结束本次咨询。"""
+    return bool(CLOSE_REQUEST_PATTERN.match((text or "").strip()))
+
+
 # ---------------------------------------------------------------- 检索兜底话术
 CLARIFY_WITH_HINT = (
     "我大概理解你想问的是「{title}」这块，但怕说偏了。你能再多说一点吗？"
