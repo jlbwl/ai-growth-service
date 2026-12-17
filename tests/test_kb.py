@@ -55,11 +55,12 @@ def test_audit_duration_is_a_range_and_defers_to_page() -> None:
 
 
 def test_withdraw_copy_uses_receive_boundary() -> None:
-    """撤回口径唯一：只能是「收单前可随时撤回」，不得说成交单前或提交后不可撤回。"""
+    """撤回口径唯一：只能是「收单前可撤回」，不得说成交单前、提交后不可撤回或加「随时」。"""
     entry = kb.load_kb().get("kb-submit-01")
     assert entry is not None
-    assert "收单前可随时撤回" in entry.body
+    assert "收单前可撤回" in entry.body
     assert "交单前可" not in entry.body
+    assert "随时" not in entry.body
 
 
 @pytest.mark.parametrize("question", ["你们佣金多少", "几天到账", "能保证通过吗"])
