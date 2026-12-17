@@ -425,6 +425,7 @@ def _handle_text(
             model=model,
             channel=CHANNEL,
             channel_user_id=row.external_userid,
+            open_kfid=row.open_kfid,
         )
     except RateLimited:
         _safe_send(client, row, RATE_LIMIT_REPLY)

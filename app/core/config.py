@@ -56,6 +56,11 @@ class Settings(BaseSettings):
     wecom_kf_secret: str = Field("", alias="WECOM_KF_SECRET")
     # 微信客服：默认客服账号（回调里也会带 open_kfid，这里只作主动发送的兜底）
     wecom_kf_open_kfid: str = Field("", alias="WECOM_KF_OPEN_KFID")
+    # 「金卢比网络客服」账号的 open_kfid：命中它走业务答疑人设；
+    # 其余（含未知/缺失）一律回落到默认的「金卢比-入驻咨询」人设。
+    wecom_kf_open_kfid_service: str = Field(
+        "wkEwGLbAAAwzwb-OQ-hEe_qIZgxbPLAg", alias="WECOM_KF_OPEN_KFID_SERVICE"
+    )
     # 转人工时指定的接待人员 userid；留空则转入"待接入池"排队，由工作台分派
     wecom_kf_handoff_servicer: str = Field("", alias="WECOM_KF_HANDOFF_SERVICER")
     # 人工接管后超过该秒数"无任何互动"（客户消息或接待人员消息）则交还 AI；<=0 关闭

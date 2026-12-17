@@ -33,10 +33,15 @@ from app.db.models import AiTrace, Conversation, HumanTask, Message
 from app.services import ai_guard, kb, kb_store, lead_capture
 from app.services.conversation_state import reset_conversation_to_ai
 from app.services.llm_client import (
-    SYSTEM_PROMPT,
+    KF_PERSONA_ONBOARDING,
+    KF_PERSONA_SERVICE,
+    REFERRAL_TO_ONBOARDING,
+    REFERRAL_TO_SERVICE,
     ChatModel,
     LLMError,
     build_user_prompt,
+    kf_persona,
+    resolve_system_prompt,
 )
 from app.services.rate_limit import Decision, Limits, RateLimiter
 
@@ -74,6 +79,48 @@ HANDOFF_KEYWORDS = (
 )
 
 _CN_MOBILE = re.compile(r"1[3-9]\d{9}")
+
+# ---------------------------------------------------------------- 微信客服跨账号边界
+# System Prompt 只是软约束：一旦知识库能召回，模型就会直接回答另一个账号的业务
+# （线上实测「金卢比网络客服」会给出完整的注册流程），所以要在检索/模型之前再做一次
+# 确定性引流。只收各自 System Prompt 里已写明要外转的窄问法，避免误伤本账号业务。
+_KF_REFERRAL_RULES: tuple[tuple[str, re.Pattern[str], str], ...] = (
+    (
+        KF_PERSONA_ONBOARDING,
+        re.compile(
+            r"做单.{0,4}(技巧|方法|思路|攻略|流程)"
+            r"|(交单|提交|上传).{0,2}(报错|失败|错误|不成功)"
+            r"|限三|不限三|三方(产品|单)"
+            r"|产品(规则|要求|政策)"
+            r"|结算(明细|记录|单号)"
+        ),
+        REFERRAL_TO_SERVICE,
+    ),
+    (
+        KF_PERSONA_SERVICE,
+        re.compile(
+            r"(怎么|如何|怎样|想|要)(注册|入驻)"
+            r"|(注册|入驻).{0,2}(准备|材料|流程|步骤|条件|要求|资质|入口)"
+            r"|新用户.{0,4}(注册|入驻)"
+        ),
+        REFERRAL_TO_ONBOARDING,
+    ),
+)
+
+
+def cross_account_referral(channel: str, open_kfid: str, text: str) -> str:
+    """微信客服双账号的跨域问法 → 固定引流话术；站内与未命中返回空串。
+
+    命中后不检索、不调模型、不转人工：这一步只负责把用户导到对的客服账号。
+    """
+    if channel != "wecom_kf":
+        return ""
+    persona = kf_persona(open_kfid)
+    value = (text or "").strip()
+    for rule_persona, pattern, reply in _KF_REFERRAL_RULES:
+        if rule_persona == persona and pattern.search(value):
+            return reply
+    return ""
 
 
 def redact_user_text(text: str, limit: int = 500) -> str:
@@ -264,6 +311,7 @@ def answer_question(
     limiter: Optional[RateLimiter] = None,
     channel: str = CHANNEL,
     channel_user_id: str = "",
+    open_kfid: str = "",
 ) -> ChatResult:
     text = (question or "").strip()
     if not text:
@@ -336,6 +384,11 @@ def answer_question(
         # ---- 客户明确要结束：回确认话术，清空上下文（不检索、不调模型、不转人工） ----
         stage = "closed"
         reply = ai_guard.CLOSE_REPLY
+    elif (referral := cross_account_referral(channel, open_kfid, text)):
+        # ---- 微信客服跨账号边界：固定引流话术，不检索、不调模型、不转人工 ----
+        stage = "cross_referral"
+        reason = "cross_account"
+        reply = referral
     else:
         # 有上下文的指代/确认短句不当作独立问题：不检索知识库，直接交给模型结合历史。
         continuation = bool(history) and ai_guard.is_contextual_short(text)
@@ -388,8 +441,10 @@ def answer_question(
                 )
             # 只有真正发起模型调用才记录模型名：拦截/兜底的行 model 为空，便于统计"实际调用量"
             model_name = getattr(model, "name", "") or settings.llm_model
+            # 人设按渠道 + open_kfid 选择：h5 单一人设，微信客服按客服账号分流
+            system_prompt = resolve_system_prompt(channel, open_kfid)
             try:
-                raw_answer = model.complete(SYSTEM_PROMPT, user_prompt, history)
+                raw_answer = model.complete(system_prompt, user_prompt, history)
             except LLMError as exc:
                 stage = "llm_error"
                 reason = str(exc)[:64]

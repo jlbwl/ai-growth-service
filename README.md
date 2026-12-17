@@ -146,6 +146,15 @@ python -m scripts.backfill_events --apply --mapping order_phone_hash.json
 | 3 输出校验 | `ai_guard.check_output` | 关键词/正则黑名单 + **数字白名单**（答案里的每个数字都必须来自本次命中的知识条目），命中整段替换兜底 |
 | 4 兜底转人工 | `ai_chat` | 召回为空/低置信/校验命中/模型异常 → 固定话术 + 写 `human_tasks` + 记录拦截原因 |
 
+**微信客服双账号人设**：仅 `channel=wecom_kf` 按 `open_kfid` 分流（`llm_client.resolve_system_prompt`）——
+`WECOM_KF_OPEN_KFID_SERVICE`（金卢比网络客服）走「业务答疑」人设，其余（含未知/缺失 `open_kfid`）
+回落「金卢比-入驻咨询」人设；站内 h5 始终用单一 `SYSTEM_PROMPT`。两套 prompt 共用同一段红线
+（不承诺收益/金额/时效、不编造审核环节、数字白名单、收单前可撤回、注入防护），
+代码层的输入拦截与输出校验对两套 prompt 完全一致。Prompt 是软约束（知识库能召回时模型会照答
+另一个账号的业务），因此两账号明确互斥的问法（如「入驻咨询」问交单报错/产品规则、
+「网络客服」问注册/入驻）在检索前由 `ai_chat.cross_account_referral` 直接回固定引流话术，
+不检索、不调模型、不转人工。
+
 **可追溯**：每次问答落一条 `ai_traces`（traceId、命中知识条目 id、知识库版本 `kb_version`、top_score、拦截阶段与原因、
 是否转人工、耗时、模型、模式），入站/出站消息共用 `messages.trace_id`；问题入库前手机号打码，
 日志只打 trace 与阶段，不出现原文。

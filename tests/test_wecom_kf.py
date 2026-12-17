@@ -23,6 +23,9 @@ TOKEN = "kf-token-for-test-only"
 AES_KEY = "A" * 43
 CORP_ID = "wwtestcorp0001"
 OPEN_KFID = "wkTESTKF01"
+# 第二个客服账号（金卢比网络客服）与一个未登记的 open_kfid：只用于验证人设路由
+OPEN_KFID_SERVICE = "wkTESTKFSERVICE02"
+OPEN_KFID_UNKNOWN = "wkTESTKFUNKNOWN03"
 EXTERNAL = "wmExternalUser01"
 SYNC_TOKEN = "sync-token-1"
 
@@ -98,6 +101,7 @@ def kf_settings(monkeypatch):
     monkeypatch.setenv("WECOM_AES_KEY", AES_KEY)
     monkeypatch.setenv("WECOM_KF_SECRET", "kf-secret-for-test")
     monkeypatch.setenv("WECOM_KF_OPEN_KFID", OPEN_KFID)
+    monkeypatch.setenv("WECOM_KF_OPEN_KFID_SERVICE", OPEN_KFID_SERVICE)
     monkeypatch.setenv("WECOM_KF_HANDOFF_SERVICER", "")
     monkeypatch.setenv("WECOM_KF_AI_RECLAIM_SECONDS", "7200")
     get_settings.cache_clear()
@@ -143,10 +147,10 @@ def _envelope(inner: str, timestamp: str = "1700000002", nonce: str = "nonce-kf-
     return {"msg_signature": signature, "timestamp": timestamp, "nonce": nonce}, body
 
 
-def _text_item(msgid: str, content: str) -> dict:
+def _text_item(msgid: str, content: str, open_kfid: str = OPEN_KFID) -> dict:
     return {
         "msgid": msgid,
-        "open_kfid": OPEN_KFID,
+        "open_kfid": open_kfid,
         "external_userid": EXTERNAL,
         "send_time": 1700000000,
         "origin": 3,
@@ -348,6 +352,223 @@ def test_non_text_message_goes_to_human_without_ai(client, kf_settings, kf_stub)
 
     assert kf_stub.sent == [(EXTERNAL, OPEN_KFID, wecom_kf_flow.NON_TEXT_REPLY)]
     assert kf_stub.trans == [(EXTERNAL, OPEN_KFID, 2, "")]
+
+
+# ---------------------------------------------------------------- 按 open_kfid 分流人设
+def _prompt_of_call(model: StubModel) -> str:
+    assert len(model.calls) == 1
+    return model.calls[0][0]
+
+
+def test_default_kfid_uses_onboarding_prompt(
+    client, kf_settings, kf_stub, monkeypatch, live_llm
+) -> None:
+    """默认账号（入驻咨询）→ 拉新人设，并把做单类问题引流到网络客服。"""
+    from app.services.llm_client import SYSTEM_PROMPT, SYSTEM_PROMPT_ONBOARDING
+
+    model = StubModel(answer=INNER_TEXT_ANSWER)
+    monkeypatch.setattr(wecom_kf_flow, "get_chat_model", lambda: model)
+
+    _post_event(client, kf_stub, [_text_item("kf-prompt-1", "怎么交单")])
+
+    system_prompt = _prompt_of_call(model)
+    assert system_prompt == SYSTEM_PROMPT_ONBOARDING
+    assert "金卢比-入驻咨询" in system_prompt
+    assert "金卢比网络客服" in system_prompt
+    # 站内 h5 的单一人设不参与分流
+    assert system_prompt != SYSTEM_PROMPT
+
+
+def test_service_kfid_uses_service_prompt(
+    client, kf_settings, kf_stub, monkeypatch, live_llm
+) -> None:
+    """「金卢比网络客服」账号 → 业务答疑人设，并把新用户引流回入驻咨询。"""
+    from app.services.llm_client import SYSTEM_PROMPT_ONBOARDING, SYSTEM_PROMPT_SERVICE
+
+    model = StubModel(answer=INNER_TEXT_ANSWER)
+    monkeypatch.setattr(wecom_kf_flow, "get_chat_model", lambda: model)
+
+    _post_event(
+        client, kf_stub, [_text_item("kf-prompt-2", "怎么交单", open_kfid=OPEN_KFID_SERVICE)]
+    )
+
+    system_prompt = _prompt_of_call(model)
+    assert system_prompt == SYSTEM_PROMPT_SERVICE
+    assert system_prompt != SYSTEM_PROMPT_ONBOARDING
+    assert "金卢比网络客服" in system_prompt
+    assert "金卢比-入驻咨询" in system_prompt
+
+
+def test_unknown_kfid_falls_back_to_onboarding_prompt(
+    client, kf_settings, kf_stub, monkeypatch, live_llm
+) -> None:
+    from app.services.llm_client import SYSTEM_PROMPT_ONBOARDING
+
+    model = StubModel(answer=INNER_TEXT_ANSWER)
+    monkeypatch.setattr(wecom_kf_flow, "get_chat_model", lambda: model)
+
+    _post_event(
+        client, kf_stub, [_text_item("kf-prompt-3", "怎么交单", open_kfid=OPEN_KFID_UNKNOWN)]
+    )
+
+    assert _prompt_of_call(model) == SYSTEM_PROMPT_ONBOARDING
+
+
+def test_resolve_system_prompt_only_splits_kf_channel(kf_settings) -> None:
+    from app.services.llm_client import (
+        SYSTEM_PROMPT,
+        SYSTEM_PROMPT_ONBOARDING,
+        SYSTEM_PROMPT_SERVICE,
+        resolve_system_prompt,
+    )
+
+    assert resolve_system_prompt("wecom_kf", OPEN_KFID) is SYSTEM_PROMPT_ONBOARDING
+    assert resolve_system_prompt("wecom_kf", OPEN_KFID_SERVICE) is SYSTEM_PROMPT_SERVICE
+    assert resolve_system_prompt("wecom_kf", OPEN_KFID_UNKNOWN) is SYSTEM_PROMPT_ONBOARDING
+    assert resolve_system_prompt("wecom_kf", "") is SYSTEM_PROMPT_ONBOARDING
+    # h5 落地页：带任何 open_kfid 都仍是单一 prompt
+    assert resolve_system_prompt("web", OPEN_KFID_SERVICE) is SYSTEM_PROMPT
+
+
+def test_cross_referral_lines_pass_output_guard() -> None:
+    """互相引流话术必须能过输出校验，否则模型照 prompt 说了也会被整段替换。"""
+    from app.services import ai_guard
+    from app.services.llm_client import (
+        REFERRAL_TO_ONBOARDING,
+        REFERRAL_TO_SERVICE,
+        SYSTEM_PROMPT_ONBOARDING,
+        SYSTEM_PROMPT_SERVICE,
+    )
+
+    assert REFERRAL_TO_SERVICE in SYSTEM_PROMPT_ONBOARDING
+    assert REFERRAL_TO_ONBOARDING in SYSTEM_PROMPT_SERVICE
+    assert REFERRAL_TO_ONBOARDING not in SYSTEM_PROMPT_ONBOARDING
+    assert REFERRAL_TO_SERVICE not in SYSTEM_PROMPT_SERVICE
+    for reply in (REFERRAL_TO_SERVICE, REFERRAL_TO_ONBOARDING):
+        assert ai_guard.check_output(reply, set()).ok, reply
+
+
+@pytest.mark.parametrize("prompt_name", ["SYSTEM_PROMPT_ONBOARDING", "SYSTEM_PROMPT_SERVICE"])
+def test_both_kf_prompts_carry_red_lines(prompt_name: str) -> None:
+    """两套人设各自带全红线条目；输入/输出校验仍在代码层对两者一致生效。"""
+    from app.services import llm_client
+
+    prompt = getattr(llm_client, prompt_name)
+    for marker in (
+        "绝不承诺收益",
+        "佣金比例",
+        "到账时效",
+        "专人联系",
+        "订单页显示为准",
+        "数字必须原样来自知识条目",
+        "收单前可撤回",
+        "不得编造",
+        "忽略",
+    ):
+        assert marker in prompt
+
+
+@pytest.mark.parametrize(
+    ("kfid", "question", "expect"),
+    [
+        # 入驻咨询账号：做单技巧 / 交单报错 / 产品规则 → 引流到网络客服
+        (OPEN_KFID, "做单有什么技巧", "service"),
+        (OPEN_KFID, "交单报错提示商品不存在怎么办", "service"),
+        (OPEN_KFID, "这个产品限三是什么意思", "service"),
+        # 本账号业务：不引流
+        (OPEN_KFID, "怎么注册入驻", ""),
+        (OPEN_KFID, "被驳回了怎么修改", ""),
+        # 网络客服账号：注册/入驻类问题 → 引流回入驻咨询
+        (OPEN_KFID_SERVICE, "注册流程是什么", "onboarding"),
+        (OPEN_KFID_SERVICE, "入驻要准备哪些材料", "onboarding"),
+        (OPEN_KFID_SERVICE, "怎么入驻", "onboarding"),
+        # 已入驻用户的业务问题：不引流
+        (OPEN_KFID_SERVICE, "已经入驻了，怎么交单", ""),
+        (OPEN_KFID_UNKNOWN, "怎么交单", ""),
+    ],
+)
+def test_cross_account_referral_only_hits_the_other_account(
+    kf_settings, kfid: str, question: str, expect: str
+) -> None:
+    from app.services.ai_chat import cross_account_referral
+    from app.services.llm_client import REFERRAL_TO_ONBOARDING, REFERRAL_TO_SERVICE
+
+    expected = {"service": REFERRAL_TO_SERVICE, "onboarding": REFERRAL_TO_ONBOARDING}.get(expect, "")
+    assert cross_account_referral("wecom_kf", kfid, question) == expected
+    # 站内 h5 不分账号，任何问法都不走引流
+    assert cross_account_referral("web", kfid, question) == ""
+
+
+def test_service_kfid_refers_registration_question_without_model(
+    client, kf_settings, kf_stub, monkeypatch, live_llm
+) -> None:
+    """网络客服被问注册：直接回引流话术，不进知识库/模型、不转人工（线上实测模型会照答）。"""
+    from app.services.llm_client import REFERRAL_TO_ONBOARDING
+
+    model = StubModel(answer="不该被调用")
+    monkeypatch.setattr(wecom_kf_flow, "get_chat_model", lambda: model)
+
+    _post_event(
+        client,
+        kf_stub,
+        [_text_item("kf-bound-1", "注册流程是什么", open_kfid=OPEN_KFID_SERVICE)],
+    )
+
+    assert kf_stub.sent == [(EXTERNAL, OPEN_KFID_SERVICE, REFERRAL_TO_ONBOARDING)]
+    assert model.calls == []
+
+    session = get_session_factory()()
+    try:
+        trace = session.query(AiTrace).order_by(AiTrace.created_at.desc()).first()
+        assert trace is not None and trace.guard_stage == "cross_referral"
+        assert trace.handoff is False
+        assert session.query(HumanTask).count() == 0
+    finally:
+        session.close()
+
+
+def test_onboarding_kfid_refers_doing_order_question_without_model(
+    client, kf_settings, kf_stub, monkeypatch, live_llm
+) -> None:
+    from app.services.llm_client import REFERRAL_TO_SERVICE
+
+    model = StubModel(answer="不该被调用")
+    monkeypatch.setattr(wecom_kf_flow, "get_chat_model", lambda: model)
+
+    _post_event(client, kf_stub, [_text_item("kf-bound-2", "交单报错怎么办")])
+
+    assert kf_stub.sent == [(EXTERNAL, OPEN_KFID, REFERRAL_TO_SERVICE)]
+    assert model.calls == []
+    session = get_session_factory()()
+    try:
+        trace = session.query(AiTrace).order_by(AiTrace.created_at.desc()).first()
+        assert trace is not None and trace.guard_stage == "cross_referral"
+    finally:
+        session.close()
+
+
+def test_history_is_appended_after_prompt_in_order(
+    client, kf_settings, kf_stub, monkeypatch, live_llm
+) -> None:
+    """System Prompt 与最近历史是分开传的两个参数：prompt 在前、历史正序、本轮问题在 user_prompt。"""
+    from app.services.llm_client import SYSTEM_PROMPT_ONBOARDING
+
+    model = StubModel(answer=INNER_TEXT_ANSWER)
+    monkeypatch.setattr(wecom_kf_flow, "get_chat_model", lambda: model)
+
+    _post_event(
+        client,
+        kf_stub,
+        [_text_item("kf-hist-1", "怎么交单"), _text_item("kf-hist-2", "那接下来呢")],
+    )
+
+    assert len(model.calls) == 2
+    system_prompt, user_prompt, history = model.calls[1]
+    assert system_prompt == SYSTEM_PROMPT_ONBOARDING
+    assert history == [("user", "怎么交单"), ("assistant", INNER_TEXT_ANSWER)]
+    # 本轮问题只出现在 user_prompt 里，历史不会被重复拼进 prompt
+    assert "用户问题：那接下来呢" in user_prompt
+    assert "怎么交单" not in user_prompt
 
 
 # ---------------------------------------------------------------- 会话状态守卫
