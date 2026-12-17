@@ -183,34 +183,6 @@ body.kb-open .ai-chat-panel { --panel-bottom: calc(8px + env(safe-area-inset-bot
 .ai-chat-close:active { background: var(--ai-paper-2); }
 .ai-chat-close:focus-visible { outline: 2px solid var(--ai-gold); outline-offset: 2px; }
 
-.ai-chat-restart {
-  display: flex; justify-content: flex-end; margin: 0 14px;
-}
-.ai-chat-restart-btn {
-  position: relative;
-  width: auto; height: 30px; min-height: 0; padding: 0 12px 0 10px;
-  display: inline-flex; align-items: center; gap: 5px;
-  font-size: 12px; line-height: 1; color: var(--ai-muted);
-  background: transparent;
-  border: 1px solid var(--ai-line);
-  border-radius: var(--ai-r-full); box-shadow: none;
-  transition: color var(--ai-duration) var(--ai-ease), border-color var(--ai-duration) var(--ai-ease),
-    background var(--ai-duration) var(--ai-ease);
-}
-/* 视觉 30px，点击热区补到 44px */
-.ai-chat-restart-btn::after { content: ''; position: absolute; inset: -7px -2px; }
-.ai-chat-restart-btn .ai-icon { width: 13px; height: 13px; }
-.ai-chat-restart-btn:active { color: var(--ai-brand-deep); border-color: var(--ai-gold-soft); background: var(--ai-paper-2); }
-.ai-chat-restart-btn:focus-visible { outline: 2px solid var(--ai-gold); outline-offset: 2px; }
-
-.ai-system {
-  align-self: center; max-width: 88%; padding: 4px 12px;
-  font-size: 12px; line-height: 1.6; text-align: center;
-  color: var(--ai-brand-deep);
-  background: rgba(235, 217, 184, 0.42);
-  border: 1px solid var(--ai-gold-soft);
-  border-radius: var(--ai-r-full);
-}
 .ai-chat-log {
   /* min-height:0 是 flex 子项能真正滚动的必要条件，否则长对话会把输入区顶出面板 */
   flex: 1; min-height: 0; overflow-y: auto;
@@ -374,7 +346,6 @@ body.kb-open .ai-chat-note { display: none; }
   }
   .ai-chat-log,
   .ai-chat-quick,
-  .ai-chat-restart,
   .ai-chat-form,
   .ai-chat-note {
     margin-left: max(14px, env(safe-area-inset-left));

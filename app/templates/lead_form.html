@@ -43,7 +43,6 @@
   <div class="ai-chat{% if chat_mode != 'live' %} is-demo{% endif %}" id="aiChat"
        data-endpoint="{{ base_path }}/api/chat/messages"
        data-stream-endpoint="{{ base_path }}/api/chat/messages/stream"
-       data-close-endpoint="{{ base_path }}/api/chat/close"
        data-campaign="{{ campaign_id }}"
        data-mode="{{ chat_mode }}"
        data-greeting="{{ chat_greeting }}">
@@ -91,23 +90,12 @@
         <button type="button" class="ai-chip" data-q="{{ q }}">{{ q }}</button>
         {% endfor %}
       </div>
-      <div class="ai-chat-restart">
-        <button type="button" class="ai-chat-restart-btn" id="aiChatRestart">
-          <svg class="ai-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-            <path d="M18.4 9.2A6.9 6.9 0 1 0 19 13.4" fill="none" stroke="currentColor" stroke-width="1.5"
-                  stroke-linecap="round" />
-            <path d="M18.7 5.6v4.1h-4.1" fill="none" stroke="currentColor" stroke-width="1.5"
-                  stroke-linecap="round" stroke-linejoin="round" />
-          </svg>
-          <span>重新开始</span>
-        </button>
-      </div>
       <form class="ai-chat-form" id="aiChatForm">
         <input id="aiChatInput" type="text" maxlength="300" autocomplete="off"
                placeholder="例如：怎么交单？" aria-label="输入你的流程问题" />
         <button type="submit" id="aiChatSend">发送</button>
       </form>
-      <p class="ai-chat-note" id="aiChatNote">收入、费用、结算时间类问题由人工回复；请勿填写身份证号、银行卡号或验证码。</p>
+      <p class="ai-chat-note" id="aiChatNote">本页面仅做疑惑问答，请勿填写身份证号、银行卡号、验证码。</p>
     </section>
   </div>
 

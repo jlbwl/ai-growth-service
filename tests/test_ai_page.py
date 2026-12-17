@@ -155,6 +155,20 @@ def test_chat_js_switches_modal_semantics_for_sheet(client) -> None:
     assert "trapFocus" in js
 
 
+def test_lead_page_note_copy_and_no_restart_button(client) -> None:
+    """说明文案与控件口径：页面不引导留手机号，也不再提供「重新开始」按钮。
+
+    「结束咨询」作为输入关键词仍可结束会话（后端能力不在本次改动内），
+    但页面不主动提示，避免文案自相矛盾。
+    """
+    html = client.get("/p/test-p1?ch=douyin").text
+    assert "本页面仅做疑惑问答，请勿填写身份证号、银行卡号、验证码。" in html
+    assert "收入、费用、结算时间类问题由人工回复" not in html
+    assert "重新开始" not in html
+    assert 'id="aiChatRestart"' not in html
+    assert "结束咨询" not in html
+
+
 def test_static_assets_are_versioned_and_cached_by_fingerprint(client) -> None:
     """静态资源必须带内容指纹：内容一变 URL 就变，老用户不用强刷。
 

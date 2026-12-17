@@ -174,7 +174,7 @@ def test_all_close_paths_share_one_service(client, db_session, live_llm, monkeyp
     assert calls == ["web_close_keyword", "web_close_button", "internal_close", "idle_timeout"]
 
 
-# ---------------------------------------------------------------- 上下文 TTL / 重新开始
+# ---------------------------------------------------------------- 上下文 TTL
 def test_context_ttl_boundary_keeps_1799_drops_1801(db_session, monkeypatch) -> None:
     from datetime import timedelta
 
@@ -239,17 +239,3 @@ def test_ttl_expired_next_message_is_first_turn(client, db_session, live_llm) ->
 
     assert stub.calls == []  # 历史已过期 → 首轮寒暄短路（不调模型、无旧上下文）
     assert again["handoff"] is False
-
-
-def test_restart_button_uses_real_first_turn_not_fake_assistant(client) -> None:
-    html = client.get("/p/test-p1?ch=douyin").text
-    assert 'id="aiChatRestart"' in html
-    assert "重新开始" in html
-    # 文案层面不再引导用户"发文字结束会话"
-    assert "结束咨询" not in html
-
-    js = client.get("/static/chat.js").text
-    assert "已为您开启新对话，请问有什么可以帮您？" in js
-    assert "ai-system" in js  # 系统提示是独立样式，不伪装成 assistant 气泡
-    assert "send('你好')" in js  # 欢迎语由真实的普通首轮请求产生
-    assert "/api/chat/close" in js

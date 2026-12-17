@@ -347,42 +347,6 @@
   });
   closeBtn.addEventListener('click', closePanel);
 
-  // 重新开始：清空服务端上下文 + 本地回到 AI 初态，并由后端真实返回欢迎语
-  var restartBtn = document.getElementById('aiChatRestart');
-  var closeEndpoint = root.getAttribute('data-close-endpoint') || '/api/chat/close';
-
-  function clearConversationId() {
-    try { window.localStorage.removeItem(storageKey); } catch (e) { /* 隐私模式忽略 */ }
-  }
-
-  // 系统提示用独立样式，不是 assistant 气泡：避免伪造"AI 说过这句话"
-  function addSystem(text) {
-    var el = document.createElement('div');
-    el.className = 'ai-system';
-    el.textContent = text;
-    log.appendChild(el);
-    scrollToBottom();
-  }
-
-  function restartChat() {
-    var convId = readConversationId();
-    clearConversationId();
-    log.textContent = '';
-    greeted = true;
-    addSystem('已为您开启新对话，请问有什么可以帮您？');
-    if (convId) {
-      fetch(closeEndpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ conversationId: convId, campaignId: campaignId })
-      }).catch(function () { /* 网络失败也只影响服务端清理，本地已重置 */ });
-    }
-    // 欢迎语走一次普通首轮请求（真实 AI 回复），不伪造 assistant 消息
-    send('你好');
-  }
-
-  if (restartBtn) restartBtn.addEventListener('click', restartChat);
-
   quick.addEventListener('click', function (event) {
     var target = event.target;
     if (!target || !target.getAttribute) return;
