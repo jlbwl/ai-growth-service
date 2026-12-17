@@ -96,6 +96,10 @@ def configure_logging(level: str = "INFO") -> None:
         level=getattr(logging, level.upper(), logging.INFO),
         format="[%(asctime)s] [%(levelname)s] %(name)s: %(message)s",
     )
+    # httpx 默认在 INFO 打完整 URL，企微接口的 access_token 就在 query 里，
+    # 会原样进日志采集系统；压到 WARNING，排查靠我们自己的 path/errcode 日志。
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 
 def get_logger(name: str) -> logging.Logger:
