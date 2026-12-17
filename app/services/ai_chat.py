@@ -30,7 +30,7 @@ from app.core.config import get_settings
 from app.core.errors import InvalidPayload, RateLimited
 from app.core.logging import get_logger, mask_phone
 from app.db.models import AiTrace, Conversation, HumanTask, Message
-from app.services import ai_guard, kb, kb_store
+from app.services import ai_guard, kb, kb_store, lead_capture
 from app.services.conversation_state import reset_conversation_to_ai
 from app.services.llm_client import (
     SYSTEM_PROMPT,
@@ -301,6 +301,8 @@ def answer_question(
     model_name = ""
 
     # ---- 第 1 层：输入规则 ----
+    # 留资识别放在输入拦截之前：用户直接甩一串号码，既不该被当成注入，也不该进模型
+    lead_turn = lead_capture.handle_turn(db, conv_id, channel, text, when)
     verdict = ai_guard.scan_input(text)
     history = recent_history(db, conv_id, channel)
     # 寒暄短路：只在"首轮"（该会话还没有历史）时启用。
@@ -311,11 +313,16 @@ def answer_question(
         if (mode == "live" and model is not None and not history)
         else ""
     )
-    if verdict.blocked:
+    if lead_turn.action != "none":
+        # ---- 聊天内双确认留资：识别号码 / 同意 / 拒绝，都不检索知识库、不调模型 ----
+        stage = f"lead_{lead_turn.action}"
+        reply = lead_turn.reply
+    elif verdict.blocked:
         stage = "input_blocked"
         reason = verdict.reason
         reply = ai_guard.block_reply(verdict.category)
-        handoff = True
+        # 证件/银行卡/验证码不需要人工介入，硬拦即可，不落 human_tasks
+        handoff = verdict.category != "sensitive_pii"
     elif soft_reply:
         # ---- 寒暄 / 致谢 / 确认：不检索知识库、不转人工，固定软话术也过输出校验 ----
         stage = "small_talk"
@@ -414,6 +421,9 @@ def answer_question(
         db, conv_id, campaign_id, client_ip, handoff, when, channel, channel_user_id
     )
     inbound = _store_message(db, conv_id, "inbound", redact_user_text(text), trace_id, when, channel)
+    if lead_turn.action == "prompt" and lead_turn.phone:
+        # 原值只挂在用户这条入站消息上（正文仍是掩码），同意后即清空
+        inbound.phone_e164 = lead_turn.phone
     _store_message(db, conv_id, "outbound", reply, trace_id, when, channel)
 
     db.add(

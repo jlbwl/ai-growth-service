@@ -75,6 +75,9 @@ class Message(Base):
     direction: Mapped[str] = mapped_column(String(8), nullable=False)  # inbound / outbound
     provider_msg_id: Mapped[str] = mapped_column(String(128), nullable=False)
     content: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    # 聊天内双确认留资：用户那条含号码的入站消息上挂一份原值（正文仍是掩码），
+    # 同意后立刻清空。全库只有这一处保留，且只保留到用户确认/过期为止。
+    phone_e164: Mapped[Optional[str]] = mapped_column(String(16), nullable=True)
     occurred_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow)
     raw_payload: Mapped[Optional[Any]] = mapped_column(JSON, nullable=True)
     # AI 答疑的可追溯键：一次问答一个 trace，入站与出站消息共用同一个值

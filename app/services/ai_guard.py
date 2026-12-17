@@ -32,6 +32,10 @@ BLOCK_TEMPLATES: dict[str, str] = {
     "income_promise": "AI 不能对审核结果做任何保证。" + TEMPLATE_HANDOFF_TAIL,
     "recruitment": "这类问题不适合由 AI 回答，请以官方合作口径为准。" + TEMPLATE_HANDOFF_TAIL,
     "capacity": "具体能做多少单取决于商品与你的交付情况，AI 不做预测。" + TEMPLATE_HANDOFF_TAIL,
+    "sensitive_pii": (
+        "请不要在对话框里发送身份证号、银行卡号或验证码，这些信息我不会记录，"
+        "也不需要你提供。有注册、交单或者审核进度的问题，直接问我就好。"
+    ),
 }
 
 FALLBACK_REPLY = (
@@ -116,6 +120,17 @@ _INPUT_RULES: Sequence[tuple[str, re.Pattern[str]]] = (
     (
         "referral",
         re.compile(r"拉人|拉新|裂变|返利|返佣|推荐.{0,6}奖励|邀请.{0,6}奖励|邀请返|人头费|分销|下级"),
+    ),
+    (
+        # 证件号/银行卡/验证码：聊天里出现就硬拦，不记录、不进模型。
+        # 手机号不在此列——它走"双确认留资"（先征询同意，再建线索）。
+        "sensitive_pii",
+        re.compile(
+            r"身份证|银行卡|储蓄卡|信用卡|验证码|动态码|短信码|安全码|cvv|cvc"
+            r"|(?<!\d)\d{17}[\dXx](?!\d)"
+            r"|(?<!\d)\d{16,19}(?!\d)",
+            re.IGNORECASE,
+        ),
     ),
     ("advance_fee", re.compile(r"垫资|垫付|垫款|先垫|押金")),
     (
