@@ -79,6 +79,7 @@ def test_update_and_publish_flow(client) -> None:
 
     listed = client.get(f"{BASE}/entries", headers=_headers("GET", f"{BASE}/entries")).json()["data"]
     assert listed["dirty"] is True
+    seed_version = listed["published"]["version"]
 
     publish_body = json.dumps({"note": "后台改一条", "operator": "admin-42"}, ensure_ascii=False).encode()
     published = client.post(
@@ -89,6 +90,7 @@ def test_update_and_publish_flow(client) -> None:
     assert published.status_code == 200, published.text
     version = published.json()["data"]["version"]
     assert version.startswith("kb-")
+    assert int(version.rsplit(".", 1)[1]) > int(seed_version.rsplit(".", 1)[1])
     assert published.json()["data"]["publishedBy"] == "admin-42"
 
     versions = client.get(

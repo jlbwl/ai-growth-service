@@ -329,7 +329,7 @@ def update_draft_entry(
 
 
 def next_version(db: Session) -> str:
-    """`kb-YYYY-MM-DD.N`：当天第 N 次发布；时钟回拨时向后找未占用的 N。"""
+    """`kb-YYYY-MM-DD.N`：当天最大序号 +1；种子可能已占用较大序号（如 `.2`）。"""
     day = now_cn().date().isoformat()
     prefix = f"{VERSION_PREFIX}{day}."
     existing = (
@@ -342,10 +342,7 @@ def next_version(db: Session) -> str:
         suffix = version[len(prefix) :]
         if suffix.isdigit():
             used.add(int(suffix))
-    candidate = 1
-    while candidate in used:
-        candidate += 1
-    return f"{prefix}{candidate}"
+    return f"{prefix}{max(used) + 1 if used else 1}"
 
 
 def publish(db: Session, operator: str, note: str = "") -> Dict[str, Any]:
