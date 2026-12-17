@@ -1280,26 +1280,32 @@ def test_invalid_welcome_text_is_marked_failed_instead_of_silently_sent(
         session.close()
 
 
-def test_handoff_keyword_creates_task_and_transfers(
+def test_handoff_keyword_sends_single_merged_text(
     client, kf_settings, kf_stub, monkeypatch, live_llm
 ) -> None:
-    """「转人工」命中关键词：回固定渠道应答，落 human_tasks，宽限后转人工。"""
+    """「转人工」命中：只发一条倒计时提示（不再先发固定应答），后面跟取消菜单。"""
     model = StubModel(answer=INNER_TEXT_ANSWER)
     monkeypatch.setattr(wecom_kf_flow, "get_chat_model", lambda: model)
 
     resp = _post_event(client, kf_stub, [_text_item("kf-msg-20", "我要转人工")])
     assert resp.status_code == 200
-    # 固定应答 + 转人工提示（秒数按配置渲染）
-    assert len(kf_stub.sent) == 2
+
+    # 一条文本 + 一条菜单：客户不会连续收到两句意思相同的话
+    assert kf_stub.events == ["text", "menu"]
+    assert len(kf_stub.sent) == 1
     reply = kf_stub.sent[0][2]
-    # 企微客服直接回固定应答，不拼模型答案（避免与渠道指路重复）
-    assert reply == ai_guard.handoff_ack(ai_guard.CHANNEL_WECOM_KF)
+    assert reply == wecom_kf_flow.handoff_prompt(60)
+    assert "60 秒内可以随时取消" in reply
+    # 固定应答那一套（"已经帮你登记，会有同事联系你"）不再出现
+    assert "已经帮你登记" not in reply
+    assert ai_guard.handoff_ack(ai_guard.CHANNEL_WECOM_KF) not in reply
     # kf 渠道指路：不出现 h5 的答疑框/页面表单/点转人工，且带安全提示
     for term in ("答疑框", "页面表单", "点转人工"):
         assert term not in reply
-    assert "已经帮你登记，会有同事联系你" in reply
     assert "身份证号、银行卡号或验证码" in reply
-    assert ai_guard.check_output(reply, set()).ok
+    # 红线不变：提示仍过输出校验，数字白名单只放行配置的秒数
+    assert ai_guard.check_output(reply, {"60"}).ok
+    assert not ai_guard.check_output(reply, set()).ok
 
     session = get_session_factory()()
     try:
@@ -1307,6 +1313,14 @@ def test_handoff_keyword_creates_task_and_transfers(
         assert len(tasks) == 1 and tasks[0].status == "pending"
         conv = session.get(Conversation, wecom_kf_flow.conversation_id(OPEN_KFID, EXTERNAL))
         assert conv is not None and conv.status == wecom_kf_flow.HANDOFF_PENDING
+        # 审计记录与客户所见一致：outbound 里存的是真正下发的倒计时文案
+        outbound = (
+            session.query(Message)
+            .filter(Message.direction == "outbound")
+            .order_by(Message.created_at.desc())
+            .first()
+        )
+        assert outbound is not None and outbound.content == reply
         trace = session.query(AiTrace).order_by(AiTrace.created_at.desc()).first()
         assert trace is not None and trace.handoff is True
         assert str(trace.blocked_reason).startswith("handoff_keyword:")

@@ -25,9 +25,11 @@
 - 同一会话在 `WECOM_KF_WELCOME_DEDUPE_SECONDS` 内只发一次，客户反复进出不刷屏。
 
 转人工的出口（转人工倒计时 + 可取消）：
-- 转人工的那一刻先发回复 + 一句转人工提示 + 一条只有一个选项的菜单（msgtype=msgmenu，
-  「取消转人工」），**先不 trans**：会话留在 state=0/1，本地标记 `handoff_pending`，宽限
+- 转人工的那一刻只发一条文本 + 一条只有一个选项的菜单（msgtype=msgmenu，「取消转人工」），
+  **先不 trans**：会话留在 state=0/1，本地标记 `handoff_pending`，宽限
   `WECOM_KF_HANDOFF_GRACE_SECONDS`（默认 60s）后才进人工队列；
+- 「转人工」类命中时，文本就是倒计时提示本身（不再先发 `ai_guard` 的固定应答，
+  同一件事只说一遍）；其它转人工原因（兜底、拦截、非文本消息）仍有各自那条回复；
 - 微信消息是静态的：提示里的秒数按配置值写死（配 60 就写 60 秒），**不做跳秒倒计时**；
 - 为什么不能转完再发：实测 state=2/3/4 下 send_msg 一律 95018，trans(4) 后立刻发又报 95013。
   留在 state=1 才能保证客户取消时立刻收到一句确认；
@@ -95,8 +97,13 @@ MENU_CANCEL_HANDOFF = "cancel_handoff"
 MENU_HEAD = "不想等人工？点下面继续问我"
 MENU_ITEMS = ((MENU_CANCEL_HANDOFF, "取消转人工"),)
 
-# 转人工提示：微信消息是静态的，只按配置值写死秒数，不做"跳秒倒计时"
-HANDOFF_PROMPT = "正在为你转接人工同事，{grace} 秒内可以随时取消；继续问我也可以。"
+# 转人工提示：微信消息是静态的，只按配置值写死秒数，不做"跳秒倒计时"。
+# 「转人工」类命中时它就是客户收到的唯一一条话术（不再先发 ai_guard 的固定应答），
+# 安全提醒并在一条里说完，避免同一件事发两遍。
+HANDOFF_PROMPT = (
+    "正在为你转接人工同事，{grace} 秒内可以随时取消，继续问我也可以。"
+    "为安全起见，请勿发送身份证号、银行卡号或验证码。"
+)
 # 取消转接后的确认：固定文案，必须能过输出校验（无数字/链接/服务承诺）
 CANCEL_HANDOFF_REPLY = "好嘞，那就继续由我帮你答～"
 
@@ -620,7 +627,20 @@ def _handle_text(
         _safe_send(client, row, exc.message)
         return _mark(db, row, "done", "invalid_payload")
 
-    outcome = _safe_send(client, row, result.reply)
+    grace = _handoff_grace_seconds()
+    announce = True
+    reply = result.reply
+    if grace > 0 and result.blocked_reason.startswith("handoff_keyword:"):
+        # 「转人工」类命中时 answer_question 给的是固定应答（"已经帮你登记，会有同事联系你…"），
+        # 与紧随其后的倒计时提示说的是同一件事：企微渠道只留倒计时那一条，菜单后面照发。
+        merged = handoff_prompt(grace)
+        if merged:
+            reply = merged
+            announce = False
+            # 审计用的 outbound 记录也换成实际下发的话术，避免库里留着客户没见过的句子
+            _rewrite_last_outbound(db, conv.id, merged)
+
+    outcome = _safe_send(client, row, reply)
 
     if outcome == SEND_SESSION_INVALID:
         # 会话已被人工接管/排队：不发、不重试，本条按 skipped 记（不是失败）
@@ -633,7 +653,14 @@ def _handle_text(
 
     if result.handoff:
         # answer_question 只负责落 human_tasks；这里补"给客户可点的出口"并进入待入队/转人工
-        _start_handoff(db, client, conv, row, reason=result.blocked_reason or result.guard_stage)
+        _start_handoff(
+            db,
+            client,
+            conv,
+            row,
+            reason=result.blocked_reason or result.guard_stage,
+            announce=announce,
+        )
     return _mark(db, row, "done")
 
 
@@ -723,6 +750,23 @@ def _cancel_pending_handoff(db: Session, conv: Conversation) -> None:
     db.commit()
 
 
+def _rewrite_last_outbound(db: Session, conv_id: str, content: str) -> None:
+    """把 answer_question 刚落库的那条 outbound 改成实际下发的话术。
+
+    转人工时我们用它替换掉固定应答（客户没收到那一句），库里若保留原文，
+    事后核对"客户到底看到了什么"就会得出错误结论。
+    """
+    row = (
+        db.query(Message)
+        .filter(Message.conversation_id == conv_id, Message.direction == "outbound")
+        .order_by(Message.created_at.desc())
+        .first()
+    )
+    if row is not None:
+        row.content = content
+        db.commit()
+
+
 def _transfer_pending_now(
     db: Session, client: WeComKfClient, conv: Conversation, row: WeComKfInbound, when: datetime
 ) -> None:
@@ -742,22 +786,31 @@ def _start_handoff(
     row: WeComKfInbound,
     reason: str,
     write_task: Optional[bool] = None,
+    announce: bool = True,
 ) -> None:
     """转人工出口：回复已发 → 转人工提示 + 单选项菜单 → 宽限期内先不 trans。
 
     只有宽限 <=0 时才立即 trans，保持旧行为（没有宽限就没有"可取消"，不发提示与菜单）。
+    `announce=False` 表示上一条回复本身就是这段倒计时提示（「转人工」命中时合并成一条），
+    这里只补菜单，不再重复发一遍。
     """
     _handoff(db, conv, row, reason, write_task)
     grace = _handoff_grace_seconds()
     if grace > 0:
-        _safe_send_handoff_prompt(client, row, grace)
+        if announce:
+            _safe_send_handoff_prompt(client, row, grace)
+        else:
+            _safe_send_menu(client, row)
         if conv.handoff_at is None:
             conv.handoff_at = now_cn()
         if conv.status != HANDOFF_WAIT:
             conv.status = HANDOFF_PENDING
         db.commit()
         logger.info(
-            "[kf] 转人工待入队 conv=%s grace=%ds（客户取消或到期再 trans）", conv.id, grace
+            "[kf] 转人工待入队 conv=%s grace=%ds announce=%s（客户取消或到期再 trans）",
+            conv.id,
+            grace,
+            announce,
         )
         return
     _safe_trans_to_human(client, row.external_userid, row.open_kfid, row.msgid)
@@ -778,23 +831,31 @@ def _safe_send(client: WeComKfClient, row: WeComKfInbound, text: str) -> str:
         return _send_error_outcome(row, exc, "回复发送")
 
 
-def _safe_send_handoff_prompt(client: WeComKfClient, row: WeComKfInbound, grace: int) -> str:
-    """转人工提示（静态秒数）+ 单选项菜单；发不出去不影响转人工本身。
-
-    提示文案是代码里的固定话术，仍过同一套输出校验（数字白名单只放行配置的秒数，
-    渠道校验拦 h5 专属入口）；校验不过就不发提示，但菜单照发——客户手里始终有一个出口。
-    """
-    prompt = HANDOFF_PROMPT.format(grace=grace)
-    invalid = _output_invalid_reason(prompt, {str(grace)})
+def handoff_prompt(grace: int) -> str:
+    """转人工提示文案：秒数按配置渲染，并过同一套输出校验；不通过返回空串（宁可不发）。"""
+    text = HANDOFF_PROMPT.format(grace=grace)
+    invalid = _output_invalid_reason(text, {str(grace)})
     if invalid:
-        logger.error("[kf] 转人工提示未通过输出校验 reason=%s msgid=%s", invalid, row.msgid)
-    else:
-        _safe_send(client, row, prompt)
+        logger.error("[kf] 转人工提示未通过输出校验 reason=%s", invalid)
+        return ""
+    return text
+
+
+def _safe_send_menu(client: WeComKfClient, row: WeComKfInbound) -> str:
+    """转人工前发那条可点菜单；发不出去不影响转人工本身。"""
     try:
         client.send_menu(row.external_userid, row.open_kfid, MENU_HEAD, MENU_ITEMS)
         return SEND_OK
     except WeComKfError as exc:
         return _send_error_outcome(row, exc, "菜单发送")
+
+
+def _safe_send_handoff_prompt(client: WeComKfClient, row: WeComKfInbound, grace: int) -> str:
+    """转人工提示（静态秒数）+ 单选项菜单；发不出去不影响转人工本身。"""
+    prompt = handoff_prompt(grace)
+    if prompt:
+        _safe_send(client, row, prompt)
+    return _safe_send_menu(client, row)
 
 
 def _safe_trans_to_human(
