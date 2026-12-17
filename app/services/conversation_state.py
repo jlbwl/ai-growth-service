@@ -38,13 +38,16 @@ def reset_conversation_to_ai(
     *,
     reason: str = "manual_close",
     now: Optional[datetime] = None,
+    reset_context: bool = True,
 ) -> bool:
     """结束会话并把本地会话交还 AI，同时清空上下文。返回企微会话是否确认结束。
 
     - 企微客服渠道：调 `service_state/trans` → 4；95016 视为已结束；
       其它错误只记日志、本地仍重置（否则会话会永久卡在 handoff）；
     - 站内渠道：没有外部状态机，只重置本地；
-    - 清空上下文用 `context_reset_at` 水位线，不删历史消息。
+    - 清空上下文用 `context_reset_at` 水位线，不删历史消息；
+    - `reset_context=False`：只交还 AI、保留上下文。用于客户主动点「继续问 AI」——
+      他要的是"接着问"，把刚聊过的内容清掉会让 AI 反问一遍。
     """
     when = now or now_cn()
     kf_ended = True
@@ -71,7 +74,14 @@ def reset_conversation_to_ai(
 
     conv.status = "open"
     conv.handoff_at = None
-    conv.context_reset_at = when
+    if reset_context:
+        conv.context_reset_at = when
     db.commit()
-    logger.info("[conv] 结束会话/交还AI conv=%s reason=%s kf_ended=%s", conv.id, reason, kf_ended)
+    logger.info(
+        "[conv] 结束会话/交还AI conv=%s reason=%s kf_ended=%s reset_context=%s",
+        conv.id,
+        reason,
+        kf_ended,
+        reset_context,
+    )
     return kf_ended

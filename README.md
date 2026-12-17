@@ -168,6 +168,22 @@ python -m scripts.backfill_events --apply --mapping order_phone_hash.json
 「网络客服」问注册/入驻）在检索前由 `ai_chat.cross_account_referral` 直接回固定引流话术，
 不检索、不调模型、不转人工。
 
+**转人工后的出口（客户不用记暗语）**：命中转人工时，先发一条可点菜单
+（`send_msg` + `msgtype=msgmenu`：「继续问AI」/「等人工联系我」），**再** `service_state/trans`。
+顺序不能反——实测 state=2/3/4 下 `send_msg` 一律 `95018`，转完人工就再也发不出消息。
+客户点选后企微按**文本消息**回传（`msgtype=text` + `text.menu_id`），所以不需要额外订阅事件：
+
+| 客户动作 | 系统行为 |
+|---|---|
+| 点「继续问AI」 | `trans(4)` 结束人工会话 + 本地交还 AI，**保留上下文**；不回话（此时必然 95018），下一句直接由 AI 回答 |
+| 点「等人工联系我」 | 本地置 `handoff_wait`，继续等人工（若首次转人工没进队列会补一次 `trans(2)`） |
+| 什么都不点、人工也没回 | 短阈值 `WECOM_KF_UNANSWERED_RECLAIM_SECONDS`（默认 900s）到点自动结束会话交还 AI |
+| 人工已回过话 | 长阈值 `WECOM_KF_AI_RECLAIM_SECONDS`（默认 7200s），按最后一条互动算 |
+
+两条阈值都可配；`WECOM_KF_AI_RECLAIM_SECONDS <= 0` 是总开关（整体关闭）。
+落地页（h5）不走这套，仍用「重新开始」按钮。实现见 `wecom_kf_flow.reclaim_idle_handoffs`
+与 `conversation_state.reset_conversation_to_ai`。
+
 **可追溯**：每次问答落一条 `ai_traces`（traceId、命中知识条目 id、知识库版本 `kb_version`、top_score、拦截阶段与原因、
 是否转人工、耗时、模型、模式），入站/出站消息共用 `messages.trace_id`；问题入库前手机号打码，
 日志只打 trace 与阶段，不出现原文。

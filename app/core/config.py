@@ -69,8 +69,12 @@ class Settings(BaseSettings):
     )
     # 转人工时指定的接待人员 userid；留空则转入"待接入池"排队，由工作台分派
     wecom_kf_handoff_servicer: str = Field("", alias="WECOM_KF_HANDOFF_SERVICER")
-    # 人工接管后超过该秒数"无任何互动"（客户消息或接待人员消息）则交还 AI；<=0 关闭
+    # 总开关：人工接管后超过该秒数"无任何互动"（客户消息或接待人员消息）则交还 AI；<=0 关闭
     wecom_kf_ai_reclaim_seconds: int = Field(7200, alias="WECOM_KF_AI_RECLAIM_SECONDS")
+    # 接待人员一条都没回过时的短兜底（从转人工那一刻算）；<=0 表示沿用上面的总阈值
+    wecom_kf_unanswered_reclaim_seconds: int = Field(
+        900, alias="WECOM_KF_UNANSWERED_RECLAIM_SECONDS"
+    )
     # 答疑上下文的时间窗口（秒）：超过该时长没有互动就视为新会话，不再带旧历史；<=0 关闭
     chat_context_ttl_seconds: int = Field(1800, alias="CHAT_CONTEXT_TTL_SECONDS")
     wecom_kf_api_base: str = Field("https://qyapi.weixin.qq.com", alias="WECOM_KF_API_BASE")

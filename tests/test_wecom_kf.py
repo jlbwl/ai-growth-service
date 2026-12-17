@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from datetime import timedelta
 
 import pytest
 
@@ -39,12 +40,16 @@ class StubKfClient:
         self.batches: list[dict] = []
         self.sync_calls: list[tuple] = []
         self.sent: list[tuple] = []
+        self.menus: list[tuple] = []
         self.trans: list[tuple] = []
         self.state_calls: list[tuple] = []
+        self.events: list[str] = []
         self.state = 0
         self.state_error = ""
+        self.trans_error = 0
         self.fail_send = False
         self.fail_send_errcode = 95001
+        self.fail_menu = False
         self.send_attempts = 0
 
     def sync_msg(self, cursor: str, token: str, open_kfid: str = "", limit: int = 1000) -> dict:
@@ -61,8 +66,25 @@ class StubKfClient:
             raise WeComKfError(
                 f"send_msg errcode={self.fail_send_errcode}", self.fail_send_errcode
             )
+        self.events.append("text")
         self.sent.append((external_userid, open_kfid, content))
         return f"out_{len(self.sent)}"
+
+    def send_menu(
+        self,
+        external_userid: str,
+        open_kfid: str,
+        head_content: str,
+        items: tuple[tuple[str, str], ...],
+        tail_content: str = "",
+    ) -> str:
+        if self.fail_menu:
+            from app.services.wecom_kf_client import WeComKfError
+
+            raise WeComKfError("send_msg errcode=95018", 95018)
+        self.events.append("menu")
+        self.menus.append((external_userid, open_kfid, head_content, tuple(items), tail_content))
+        return f"menu_{len(self.menus)}"
 
     def get_service_state(self, external_userid: str, open_kfid: str) -> int:
         from app.services.wecom_kf_client import WeComKfError
@@ -75,7 +97,12 @@ class StubKfClient:
     def trans_service_state(
         self, external_userid: str, open_kfid: str, service_state: int, servicer_userid: str = ""
     ) -> dict:
+        from app.services.wecom_kf_client import WeComKfError
+
+        self.events.append(f"trans:{service_state}")
         self.trans.append((external_userid, open_kfid, service_state, servicer_userid))
+        if self.trans_error:
+            raise WeComKfError(f"trans errcode={self.trans_error}", self.trans_error)
         return {"errcode": 0}
 
 
@@ -104,6 +131,7 @@ def kf_settings(monkeypatch):
     monkeypatch.setenv("WECOM_KF_OPEN_KFID_SERVICE", OPEN_KFID_SERVICE)
     monkeypatch.setenv("WECOM_KF_HANDOFF_SERVICER", "")
     monkeypatch.setenv("WECOM_KF_AI_RECLAIM_SECONDS", "7200")
+    monkeypatch.setenv("WECOM_KF_UNANSWERED_RECLAIM_SECONDS", "900")
     get_settings.cache_clear()
     yield
     get_settings.cache_clear()
@@ -176,6 +204,19 @@ def _image_item(msgid: str) -> dict:    return {
         "origin": 3,
         "msgtype": "image",
         "image": {"media_id": "media-1"},
+    }
+
+
+def _menu_click_item(msgid: str, menu_id: str, content: str, open_kfid: str = OPEN_KFID) -> dict:
+    """客户点菜单项后企微回传的真实结构（2026-12-17 生产实测）：文本消息 + text.menu_id。"""
+    return {
+        "msgid": msgid,
+        "open_kfid": open_kfid,
+        "external_userid": EXTERNAL,
+        "send_time": 1700000000,
+        "origin": 3,
+        "msgtype": "text",
+        "text": {"content": content, "menu_id": menu_id, "mentioned_list": []},
     }
 
 
@@ -571,6 +612,177 @@ def test_history_is_appended_after_prompt_in_order(
     assert "怎么交单" not in user_prompt
 
 
+# ---------------------------------------------------------------- 转人工的出口菜单
+def test_send_menu_payload_matches_msgmenu_contract() -> None:
+    """菜单消息构造：msgtype=msgmenu + click 项 id/文案，id 就是点击回传的 menu_id。"""
+    import httpx
+
+    from app.services.wecom_kf_client import WeComKfClient
+
+    captured: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/cgi-bin/gettoken":
+            return httpx.Response(
+                200, json={"errcode": 0, "access_token": "tok", "expires_in": 7200}
+            )
+        captured["payload"] = json.loads(request.content)
+        return httpx.Response(200, json={"errcode": 0, "errmsg": "ok", "msgid": "mid-1"})
+
+    kf = WeComKfClient("corp", "secret", transport=httpx.MockTransport(handler))
+    msgid = kf.send_menu(EXTERNAL, OPEN_KFID, "头", wecom_kf_flow.MENU_ITEMS, "尾")
+
+    assert msgid == "mid-1"
+    payload = captured["payload"]
+    assert payload["touser"] == EXTERNAL and payload["open_kfid"] == OPEN_KFID
+    assert payload["msgtype"] == "msgmenu"
+    menu = payload["msgmenu"]
+    assert menu["head_content"] == "头" and menu["tail_content"] == "尾"
+    assert menu["list"] == [
+        {"type": "click", "click": {"id": "continue_ai", "content": "继续问AI"}},
+        {"type": "click", "click": {"id": "wait_human", "content": "等人工联系我"}},
+    ]
+
+
+def test_handoff_sends_menu_before_transfer(client, kf_settings, kf_stub) -> None:
+    """顺序必须是 文本 → 菜单 → trans：转完人工 state=2/3 就发不出消息了（实测 95018）。"""
+    _post_event(client, kf_stub, [_text_item("kf-menu-1", "怎么交单")])
+
+    assert kf_stub.events == ["text", "menu", "trans:2"]
+    assert len(kf_stub.menus) == 1
+    external_userid, open_kfid, head, items, tail = kf_stub.menus[0]
+    assert (external_userid, open_kfid) == (EXTERNAL, OPEN_KFID)
+    assert head and tail
+    assert [item_id for item_id, _ in items] == ["continue_ai", "wait_human"]
+    assert [content for _, content in items] == ["继续问AI", "等人工联系我"]
+
+
+def test_non_text_handoff_also_sends_menu_before_transfer(client, kf_settings, kf_stub) -> None:
+    _post_event(client, kf_stub, [_image_item("kf-menu-9")])
+    assert kf_stub.events == ["text", "menu", "trans:2"]
+
+
+def test_menu_send_failure_does_not_block_handoff(client, kf_settings, kf_stub) -> None:
+    kf_stub.fail_menu = True
+    _post_event(client, kf_stub, [_text_item("kf-menu-8", "怎么交单")])
+
+    session = get_session_factory()()
+    try:
+        conv = session.get(Conversation, wecom_kf_flow.conversation_id(OPEN_KFID, EXTERNAL))
+        assert conv is not None and conv.status == "handoff"
+        row = session.get(wecom_models.WeComKfInbound, "kf-menu-8")
+        assert row is not None and row.status == "done"
+    finally:
+        session.close()
+    assert kf_stub.trans == [(EXTERNAL, OPEN_KFID, 2, "")]
+
+
+def test_menu_continue_ai_ends_human_and_next_question_goes_to_ai(
+    client, kf_settings, kf_stub, monkeypatch, live_llm
+) -> None:
+    """点「继续问AI」：结束人工会话 + 交还 AI；下一句话直接由 AI 回答，且上下文不清空。"""
+    session, conv_id, _ = _seed_handoff([(60, 3)])
+    session.close()
+    kf_stub.state = 3
+
+    _post_event(client, kf_stub, [_menu_click_item("kf-menu-2", "continue_ai", "继续问AI")])
+
+    # 人工会话刚结束时 send_msg 必然 95018，所以这里不回话，只做状态机
+    assert kf_stub.trans == [(EXTERNAL, OPEN_KFID, 4, "")]
+    assert kf_stub.sent == []
+
+    check = get_session_factory()()
+    try:
+        row = check.get(wecom_models.WeComKfInbound, "kf-menu-2")
+        assert row is not None and row.status == "done" and row.error == "menu:continue_ai"
+        conv = check.get(Conversation, conv_id)
+        assert conv is not None and conv.status == "open" and conv.handoff_at is None
+        # 保留上下文：客户点「继续问AI」要的是接着问，不是从零开始
+        assert conv.context_reset_at is None
+    finally:
+        check.close()
+
+    # 客户下一句话：state 回到 0（未处理），AI 正常回答
+    model = StubModel(answer=INNER_TEXT_ANSWER)
+    monkeypatch.setattr(wecom_kf_flow, "get_chat_model", lambda: model)
+    kf_stub.state = 0
+    _post_event(client, kf_stub, [_text_item("kf-menu-3", "那审核要多久")])
+    assert (EXTERNAL, OPEN_KFID, INNER_TEXT_ANSWER) in kf_stub.sent
+
+
+def test_menu_wait_human_keeps_human_and_skips_short_reclaim(client, kf_settings, kf_stub) -> None:
+    session, conv_id, now = _seed_handoff([(60, 3)])
+    session.close()
+    kf_stub.state = 3
+
+    _post_event(client, kf_stub, [_menu_click_item("kf-menu-4", "wait_human", "等人工联系我")])
+
+    # 已经在人工手里，不必再 trans 一次
+    assert kf_stub.trans == []
+    check = get_session_factory()()
+    try:
+        conv = check.get(Conversation, conv_id)
+        assert conv is not None and conv.status == wecom_kf_flow.HANDOFF_WAIT
+        row = check.get(wecom_models.WeComKfInbound, "kf-menu-4")
+        assert row is not None and row.status == "done" and row.error == "menu:wait_human"
+        # 客户明确要等人工：即使过了短阈值也不抢回
+        stats = wecom_kf_flow.reclaim_idle_handoffs(check, kf_stub, now=now + timedelta(seconds=1000))
+        assert stats["reclaimed"] == 0
+        assert check.get(Conversation, conv_id).status == wecom_kf_flow.HANDOFF_WAIT
+    finally:
+        check.close()
+
+
+def test_menu_wait_human_requeues_when_ai_still_owns_session(client, kf_settings, kf_stub) -> None:
+    """首次转人工可能因接待人不可用没进队列（95014）：客户明确要等人工时补一次。"""
+    session, conv_id, _ = _seed_handoff([(60, 3)])
+    session.close()
+    kf_stub.state = 1
+
+    _post_event(client, kf_stub, [_menu_click_item("kf-menu-5", "wait_human", "等人工联系我")])
+
+    assert kf_stub.trans == [(EXTERNAL, OPEN_KFID, 2, "")]
+    check = get_session_factory()()
+    try:
+        conv = check.get(Conversation, conv_id)
+        assert conv is not None and conv.status == wecom_kf_flow.HANDOFF_WAIT
+    finally:
+        check.close()
+
+
+def test_unknown_menu_id_is_ignored(client, kf_settings, kf_stub) -> None:
+    session, conv_id, _ = _seed_handoff([(60, 3)])
+    session.close()
+    kf_stub.state = 3
+
+    _post_event(client, kf_stub, [_menu_click_item("kf-menu-6", "other_item", "其他")])
+
+    assert kf_stub.trans == []
+    check = get_session_factory()()
+    try:
+        row = check.get(wecom_models.WeComKfInbound, "kf-menu-6")
+        assert row is not None and row.status == "skipped"
+        assert check.get(Conversation, conv_id).status == "handoff"
+    finally:
+        check.close()
+
+
+def test_servicer_transfer_falls_back_to_queue(client, kf_settings, kf_stub, monkeypatch) -> None:
+    """指定接待人不是该客服账号的接待人员（95014）时，要回落待接入池，否则转人工等于没转。"""
+    from app.core.config import get_settings
+
+    monkeypatch.setenv("WECOM_KF_HANDOFF_SERVICER", "SunKai")
+    get_settings.cache_clear()
+    kf_stub.trans_error = 95014
+
+    _post_event(client, kf_stub, [_text_item("kf-menu-7", "怎么交单")])
+
+    assert kf_stub.trans == [
+        (EXTERNAL, OPEN_KFID, 3, "SunKai"),
+        (EXTERNAL, OPEN_KFID, 2, ""),
+    ]
+
+
 # ---------------------------------------------------------------- 会话状态守卫
 def test_enter_session_event_sends_greeting(client, kf_settings, kf_stub) -> None:
     """事件 origin=4，但 enter_session 必须能发欢迎语：事件判断要在 origin 之前。"""
@@ -836,8 +1048,9 @@ def test_reclaim_over_threshold_ends_session_and_returns_to_ai(
         session.close()
 
 
-def test_reclaim_threshold_boundary_is_not_reclaimed(client, kf_settings, kf_stub) -> None:
-    session, conv_id, now = _seed_handoff([(7200, 3)])
+def test_reclaim_long_threshold_boundary_is_not_reclaimed(client, kf_settings, kf_stub) -> None:
+    # 人工已回过话 → 用长阈值；刚好等于 7200s（常见于整点扫描）不算超过
+    session, conv_id, now = _seed_handoff([(7200, 3), (7200, 5)])
     try:
         stats = wecom_kf_flow.reclaim_idle_handoffs(session, kf_stub, now=now)
         assert stats["reclaimed"] == 0 and stats["skipped"] == 1
@@ -846,6 +1059,84 @@ def test_reclaim_threshold_boundary_is_not_reclaimed(client, kf_settings, kf_stu
         assert session.get(Conversation, conv_id).status == "handoff"
     finally:
         session.close()
+
+
+def test_unanswered_handoff_is_reclaimed_on_short_threshold(client, kf_settings, kf_stub) -> None:
+    """转人工后接待人员一条都没回：15 分钟（默认 900s）就交还 AI。"""
+    session, conv_id, now = _seed_handoff([(901, 3)])
+    try:
+        stats = wecom_kf_flow.reclaim_idle_handoffs(session, kf_stub, now=now)
+        assert stats == {"reclaimed": 1, "skipped": 0, "failed": 0}
+        assert kf_stub.trans == [(EXTERNAL, OPEN_KFID, 4, "")]
+        session.expire_all()
+        conv = session.get(Conversation, conv_id)
+        assert conv is not None and conv.status == "open" and conv.handoff_at is None
+    finally:
+        session.close()
+
+
+def test_unanswered_handoff_not_reclaimed_before_short_threshold(
+    client, kf_settings, kf_stub
+) -> None:
+    session, _conv_id, now = _seed_handoff([(60, 3)])
+    try:
+        stats = wecom_kf_flow.reclaim_idle_handoffs(session, kf_stub, now=now)
+        assert stats["reclaimed"] == 0 and stats["skipped"] == 1
+        assert kf_stub.trans == []
+    finally:
+        session.close()
+
+
+def test_answered_handoff_keeps_long_threshold(client, kf_settings, kf_stub) -> None:
+    """接待人员回过话（origin=5）后，不能按短阈值 15 分钟抢回，只在长阈值后交还。"""
+    session, conv_id, now = _seed_handoff([(901, 3), (600, 5)])
+    try:
+        stats = wecom_kf_flow.reclaim_idle_handoffs(session, kf_stub, now=now)
+        assert stats["reclaimed"] == 0 and stats["skipped"] == 1
+        assert kf_stub.trans == []
+
+        # 再往后（超过长阈值）就正常交还
+        stats = wecom_kf_flow.reclaim_idle_handoffs(
+            session, kf_stub, now=now + timedelta(seconds=7200)
+        )
+        assert stats["reclaimed"] == 1
+        session.expire_all()
+        assert session.get(Conversation, conv_id).status == "open"
+    finally:
+        session.close()
+
+
+def test_unanswered_threshold_is_configurable(client, kf_settings, kf_stub, monkeypatch) -> None:
+    from app.core.config import get_settings
+
+    monkeypatch.setenv("WECOM_KF_UNANSWERED_RECLAIM_SECONDS", "120")
+    get_settings.cache_clear()
+    session, conv_id, now = _seed_handoff([(121, 3)])
+    try:
+        stats = wecom_kf_flow.reclaim_idle_handoffs(session, kf_stub, now=now)
+        assert stats["reclaimed"] == 1
+        session.expire_all()
+        assert session.get(Conversation, conv_id).status == "open"
+    finally:
+        session.close()
+        get_settings.cache_clear()
+
+
+def test_unanswered_threshold_change_keeps_session_when_larger(
+    client, kf_settings, kf_stub, monkeypatch
+) -> None:
+    from app.core.config import get_settings
+
+    monkeypatch.setenv("WECOM_KF_UNANSWERED_RECLAIM_SECONDS", "3600")
+    get_settings.cache_clear()
+    session, conv_id, now = _seed_handoff([(901, 3)])
+    try:
+        stats = wecom_kf_flow.reclaim_idle_handoffs(session, kf_stub, now=now)
+        assert stats["reclaimed"] == 0 and stats["skipped"] == 1
+        assert session.get(Conversation, conv_id).status == "handoff"
+    finally:
+        session.close()
+        get_settings.cache_clear()
 
 
 def test_reclaim_skipped_when_servicer_just_replied(client, kf_settings, kf_stub) -> None:

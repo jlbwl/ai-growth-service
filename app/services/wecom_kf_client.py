@@ -3,7 +3,7 @@
 用到的接口（都要求 corpId + 微信客服 Secret 换来的 access_token）：
 - `GET /cgi-bin/gettoken`：token 2 小时有效，本地缓存到过期前 5 分钟；
 - `POST /cgi-bin/kf/sync_msg`：回调只推"有新消息"，正文必须靠它拉；
-- `POST /cgi-bin/kf/send_msg`：回复客户；
+- `POST /cgi-bin/kf/send_msg`：回复客户（文本 + 可点菜单 msgmenu）；
 - `POST /cgi-bin/kf/service_state/get`：查会话当前由谁接待（决定 AI 能不能插话）；
 - `POST /cgi-bin/kf/service_state/trans`：把会话转入人工/待接入池，避免转人工后沉底。
 
@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import threading
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Sequence, Tuple
 
 import httpx
 
@@ -155,6 +155,37 @@ class WeComKfClient:
             "open_kfid": open_kfid,
             "msgtype": "text",
             "text": {"content": content},
+        }
+        data = self._post("/cgi-bin/kf/send_msg", payload)
+        return str(data.get("msgid") or "")
+
+    def send_menu(
+        self,
+        external_userid: str,
+        open_kfid: str,
+        head_content: str,
+        items: Sequence[Tuple[str, str]],
+        tail_content: str = "",
+    ) -> str:
+        """发一条可点菜单（msgtype=msgmenu）。items 是 (菜单 id, 展示文案)。
+
+        客户点某一项后，企微按**文本消息**推送回来：`msgtype=text`，
+        `text.content` 为展示文案，`text.menu_id` 为这里给的菜单 id
+        （2026-12-17 生产实测，见 wecom_kf_flow 顶部说明）。
+        """
+        menu_items = [
+            {"type": "click", "click": {"id": str(item_id), "content": str(content)}}
+            for item_id, content in items
+        ]
+        payload = {
+            "touser": external_userid,
+            "open_kfid": open_kfid,
+            "msgtype": "msgmenu",
+            "msgmenu": {
+                "head_content": head_content,
+                "list": menu_items,
+                "tail_content": tail_content,
+            },
         }
         data = self._post("/cgi-bin/kf/send_msg", payload)
         return str(data.get("msgid") or "")
