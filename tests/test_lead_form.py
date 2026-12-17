@@ -19,6 +19,28 @@ def test_get_form_renders(client, fake_promo) -> None:
     assert "disabled" in resp.text
 
 
+def test_form_uses_external_scripts_only(client, fake_promo) -> None:
+    """线上 CSP 是 script-src 'self'（无 unsafe-inline），内联脚本会被浏览器拦掉。
+
+    曾因勾选同意后的启用逻辑写在模板内联 <script> 里，被 CSP 拦截后按钮永远是
+    禁用态、点了没反应（手机号与勾选都正确也提交不了）。前端逻辑必须走静态文件。
+    """
+    body = client.get("/p/test-p1?ch=douyin").text
+    assert "/static/lead_form.js" in body
+    pos = body.find("<script")
+    while pos != -1:
+        tag_end = body.find(">", pos)
+        assert "src=" in body[pos:tag_end], f"出现内联脚本：{body[pos:tag_end]}"
+        pos = body.find("<script", tag_end)
+
+
+def test_lead_form_js_syncs_button_with_consent(client) -> None:
+    resp = client.get("/static/lead_form.js")
+    assert resp.status_code == 200
+    assert "btn.disabled = !agree.checked" in resp.text
+    assert "addEventListener('change'" in resp.text
+
+
 def test_submit_without_agree_is_rejected(client, fake_promo, db_session) -> None:
     from app.db.models import Lead
 

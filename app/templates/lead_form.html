@@ -74,16 +74,7 @@
   </div>
 
   <script src="{{ base_path }}/static/chat.js" defer></script>
-  <script>
-    // 默认不勾选；不勾选则按钮禁用（后端仍会强制校验，前端只是提示）
-    (function () {
-      var agree = document.getElementById('agree');
-      var btn = document.getElementById('submitBtn');
-      if (!agree || !btn) return;
-      function sync() { btn.disabled = !agree.checked; }
-      agree.addEventListener('change', sync);
-      sync();
-    })();
-  </script>
+  <!-- 不得写回内联脚本：线上 CSP 为 script-src 'self'（无 unsafe-inline），内联会被拦 -->
+  <script src="{{ base_path }}/static/lead_form.js" defer></script>
 </body>
 </html>
