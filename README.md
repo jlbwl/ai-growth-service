@@ -135,7 +135,20 @@ python -m scripts.backfill_events --apply --mapping order_phone_hash.json
 金额、结算时效**；不确定就转人工。实现见 `app/services/ai_chat.py`（编排）、
 `ai_guard.py`（输入/输出规则）、`kb.py`（检索）、`kb_store.py` + `kb_validation.py`（落库/发布/硬校验）、
 `llm_client.py`（模型）。知识库线上来源是数据库（草稿 + 发布快照），管理端在 promo `/admin/`
-的「AI 答疑知识库」维护，点发布即生效；`app/knowledge/kb_v1.json` 仅作初始种子与内容回归测试。
+的「AI 答疑知识库」维护，点发布即生效。
+
+**知识库维护（不要手改 JSON）**
+
+- 内容唯一入口：promo 管理端「AI 答疑知识库」编辑 → 点「发布」；答疑立即切到新快照，无需重启/发版。
+- 发布成功后自动导出，两个位置内容逐字节一致：
+  - `/www/wwwroot/ai-growth/shared/kb_export/kb_v1.json`：权威件，固定落 shared（不写 release 目录，回滚不丢）；
+  - `app/knowledge/kb_v1.json`：仓库内可查阅窗口。
+- 文件顶部 `meta` 已写「自动生成，请勿手改」（`generated` / `note` / `kbVersion` / `exportedAt`）；
+  手改不会生效，它只在空库时被当成一次种子。导出逻辑见 `app/services/kb_export.py`。
+- 手工补导（排查 / 首次部署）：`python -m scripts.export_kb [--version kb-YYYY-MM-DD.N] [--stdout]`。
+  导出失败只记日志，**不影响发布结果**。
+- 自查：`app/knowledge/kb_v1.json` 的 `meta.kbVersion` 应等于 `/health` 的 `checks.ai.kbVersion`；
+  发现与预期不符就报给维护者，不要直接改文件。
 
 **四层防线（顺序不可调换）**
 

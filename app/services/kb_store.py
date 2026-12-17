@@ -27,11 +27,13 @@ from sqlalchemy.orm import Session
 
 from app.core.clock import now_cn
 from app.core.errors import AppError
+from app.core.logging import get_logger
 from app.db.models import KbEntryRecord, KbVersion, KbVersionEntry
-from app.services import kb, kb_validation
+from app.services import kb, kb_export, kb_validation
 
 VERSION_PREFIX = "kb-"
 _PUBLISHED_CACHE: Optional[Tuple[str, kb.KnowledgeBase]] = None
+logger = get_logger(__name__)
 
 def _not_found(message: str) -> AppError:
     return AppError(message, 6009, 404)
@@ -389,6 +391,20 @@ def publish(db: Session, operator: str, note: str = "") -> Dict[str, Any]:
         db.rollback()
         raise AppError("发布冲突，请重试", 6008, 409) from None
     clear_published_cache()
+
+    # 发布已生效后再导出种子文件；导出失败只记日志，绝不改变发布结果。
+    try:
+        exported = kb_export.export(db, version=version)
+    except Exception as exc:  # noqa: BLE001 - 导出的任何异常都不能影响发布本身
+        logger.warning("[kb] 发布后导出失败（发布已生效）：%s", exc)
+    else:
+        logger.info(
+            "[kb] 已导出 %s（%d 条）→ %s",
+            exported.version,
+            exported.entry_count,
+            " / ".join(str(path) for path in exported.written),
+        )
+
     return {
         "version": version,
         "entryCount": len(drafts),

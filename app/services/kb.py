@@ -6,8 +6,9 @@
 引入 embedding 会多一个外部依赖与一次网络往返，对这类短问句并不划算。
 
 知识库的**线上来源是数据库**（草稿 + 发布快照，见 app/services/kb_store.py）；
-`app/knowledge/kb_v1.json` 仅作为**初始种子**与内容回归测试的事实源：
-改内容走 promo 管理端「AI 答疑知识库」并点发布，不需要改代码/重启。
+`app/knowledge/kb_v1.json` 是**自动生成的种子 + 可查阅窗口**（见 app/services/kb_export.py），
+只在空库时灌一次种子：改内容走 promo 管理端「AI 答疑知识库」并点发布，不需要改代码/重启；
+发布成功后脚本会自动重新导出该文件，手改它不会生效。
 
 条目结构：id / title / body / domains / keywords / source。
 - keywords 是人工维护的领域词，权重最高（避免"审核"这种通用词压过准确条目）；
@@ -81,6 +82,11 @@ def bigrams(text: str) -> set[str]:
 
 
 def _build(raw: dict) -> KnowledgeBase:
+    # meta 是导出脚本写的「自动生成，请勿手改」说明；种子读取只认它来兜底版本/日期，
+    # 其余字段照旧，保证旧文件（没有 meta）与新导出文件都能当种子。
+    meta = raw.get("meta")
+    if not isinstance(meta, dict):
+        meta = {}
     entries: List[KbEntry] = []
     for item in raw.get("entries") or []:
         entries.append(
@@ -94,8 +100,8 @@ def _build(raw: dict) -> KnowledgeBase:
             )
         )
     return KnowledgeBase(
-        version=str(raw.get("version") or "unknown"),
-        updated_at=str(raw.get("updatedAt") or ""),
+        version=str(raw.get("version") or meta.get("kbVersion") or "unknown"),
+        updated_at=str(raw.get("updatedAt") or (str(meta.get("exportedAt") or "")[:10])),
         entries=tuple(entries),
     )
 
