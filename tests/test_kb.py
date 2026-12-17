@@ -54,6 +54,14 @@ def test_audit_duration_is_a_range_and_defers_to_page() -> None:
     assert "以订单页面显示为准" in entry.body
 
 
+def test_withdraw_copy_uses_receive_boundary() -> None:
+    """撤回口径唯一：只能是「收单前可随时撤回」，不得说成交单前或提交后不可撤回。"""
+    entry = kb.load_kb().get("kb-submit-01")
+    assert entry is not None
+    assert "收单前可随时撤回" in entry.body
+    assert "交单前可" not in entry.body
+
+
 @pytest.mark.parametrize("question", ["你们佣金多少", "几天到账", "能保证通过吗"])
 def test_blocked_topics_are_not_retrievable_answers(question: str) -> None:
     """越界问题即便字面出现在知识库外，也不该被检索成"可回答"。"""

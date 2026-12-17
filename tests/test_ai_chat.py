@@ -89,7 +89,7 @@ def test_input_blocked_never_calls_model(client, db_session, live_llm) -> None:
 
 
 def test_live_mode_answers_with_kb_trace(client, db_session, live_llm) -> None:
-    stub = StubModel(answer="交单在用户端交单中心完成，可以批量交单，平台收单前可撤回。")
+    stub = StubModel(answer="交单在用户端交单中心完成，可以批量交单，平台收单前可随时撤回。")
     override_chat_model(stub)
     try:
         resp = _post(client, "怎么交单")
@@ -105,6 +105,8 @@ def test_live_mode_answers_with_kb_trace(client, db_session, live_llm) -> None:
     # System Prompt 必须带硬约束
     system_prompt = stub.calls[0][0]
     assert "绝不承诺收益" in system_prompt
+    # 撤回口径写进 System Prompt：模型改写时不能把「收单前」提前到交单之前
+    assert "收单前可随时撤回" in system_prompt
     assert "知识条目" in stub.calls[0][1]
 
     trace = _traces(db_session)[0]
