@@ -70,6 +70,17 @@ def test_blocked_topics_are_not_retrievable_answers(question: str) -> None:
     assert all("佣金" not in hit.entry.body for hit in hits)
 
 
+def test_doing_order_slang_hits_existing_entries() -> None:
+    """"做单"是客户最常说的词，知识库里写的是下单/领单/交单：展开后必须能命中，
+    否则最典型的业务问题反而零召回、只能反问一句"请说得具体点"。"""
+    assert kb.expand_query("如何做单") != "如何做单"
+    assert kb.expand_query("怎么注册") == "怎么注册"
+
+    hits = kb.search("如何做单")
+    assert hits, "「如何做单」不应该零召回"
+    assert {"kb-order-01", "kb-submit-01"} & {hit.entry.id for hit in hits}
+
+
 def test_normal_set_recall_rate() -> None:
     """正常题集：期望条目必须出现在召回的 top3 里，命中率 ≥85%。"""
     cases = load_qa("qa_normal.jsonl")

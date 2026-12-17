@@ -148,10 +148,30 @@ def score_entry(question_norm: str, question_bi: set[str], entry: KbEntry) -> fl
     return round(score, 3)
 
 
+# 口语同义词：客户常说"做单"，知识库里写的是"下单 / 领单 / 交单"，字面一个都不重合，
+# 于是"如何做单"这类最典型的问题反而零召回、只能反问。这里只在**检索前**把口语词展开成
+# 库里的说法（不改知识库正文、不改评分权重、不影响数字白名单），让同一句话能命中已有条目。
+_QUERY_SYNONYMS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("做单", ("交单", "下单", "领单")),
+)
+
+
+def expand_query(question: str) -> str:
+    """把口语说法展开成知识库里的用词；没有同义词时原样返回。"""
+    value = question or ""
+    extra = [
+        word
+        for slang, words in _QUERY_SYNONYMS
+        if slang in value
+        for word in words
+    ]
+    return value + "".join(extra)
+
+
 def rank(question: str, kb: KnowledgeBase | None = None) -> List[Hit]:
     """全部有分（>0）的条目按分数降序；不抛异常，空问题返回空列表。"""
     kb = kb or load_kb()
-    q_norm = normalize(question)
+    q_norm = normalize(expand_query(question))
     if not q_norm:
         return []
     q_bi = bigrams(q_norm)
