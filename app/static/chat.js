@@ -188,32 +188,41 @@
   });
   closeBtn.addEventListener('click', closePanel);
 
-  // 结束咨询：清空服务端上下文 + 本地回到 AI 初态（不删日志，只换新会话 id）
-  var endBtn = document.getElementById('aiChatEnd');
+  // 重新开始：清空服务端上下文 + 本地回到 AI 初态，并由后端真实返回欢迎语
+  var restartBtn = document.getElementById('aiChatRestart');
   var closeEndpoint = root.getAttribute('data-close-endpoint') || '/api/chat/close';
 
   function clearConversationId() {
     try { window.localStorage.removeItem(storageKey); } catch (e) { /* 隐私模式忽略 */ }
   }
 
-  function endChat() {
+  // 系统提示用独立样式，不是 assistant 气泡：避免伪造"AI 说过这句话"
+  function addSystem(text) {
+    var el = document.createElement('div');
+    el.className = 'ai-system';
+    el.textContent = text;
+    log.appendChild(el);
+    scrollToBottom();
+  }
+
+  function restartChat() {
     var convId = readConversationId();
     clearConversationId();
     log.textContent = '';
-    greeted = false;
-    addBubble(greeting, 'bot');
     greeted = true;
-    addBubble('已结束本次咨询哈，有新问题随时问我。', 'bot');
-    if (input) input.focus();
-    if (!convId) return;
-    fetch(closeEndpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ conversationId: convId, campaignId: campaignId })
-    }).catch(function () { /* 网络失败也只影响服务端清理，本地已重置 */ });
+    addSystem('已为您开启新对话，请问有什么可以帮您？');
+    if (convId) {
+      fetch(closeEndpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ conversationId: convId, campaignId: campaignId })
+      }).catch(function () { /* 网络失败也只影响服务端清理，本地已重置 */ });
+    }
+    // 欢迎语走一次普通首轮请求（真实 AI 回复），不伪造 assistant 消息
+    send('你好');
   }
 
-  if (endBtn) endBtn.addEventListener('click', endChat);
+  if (restartBtn) restartBtn.addEventListener('click', restartChat);
 
   quick.addEventListener('click', function (event) {
     var target = event.target;

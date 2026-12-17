@@ -20,6 +20,7 @@ import re
 import time
 import uuid
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from typing import Any, List, Optional
 
 from sqlalchemy.orm import Session
@@ -195,10 +196,18 @@ def recent_history(
     """
     rows = db.query(Message).filter(Message.conversation_id == conv_id, Message.channel == channel)
     conv = db.get(Conversation, conv_id)
+    # 两道水位线取更严格的那个：
+    # 1) 结束咨询/交还 AI 的 context_reset_at；
+    # 2) 上下文 TTL——超过 CHAT_CONTEXT_TTL_SECONDS 没互动就视为新会话。
+    cutoff: Optional[datetime] = None
+    ttl = int(get_settings().chat_context_ttl_seconds or 0)
+    if ttl > 0:
+        cutoff = now_cn() - timedelta(seconds=ttl)
     if conv is not None and conv.context_reset_at is not None:
-        # 结束咨询后旧消息仍在库里（审计要留痕），但不能再喂给模型。
-        # 用严格大于：结束那一轮本身的问答与分界时刻是同一时间戳，必须一起排除。
-        rows = rows.filter(Message.occurred_at > conv.context_reset_at)
+        cutoff = conv.context_reset_at if cutoff is None else max(cutoff, conv.context_reset_at)
+    if cutoff is not None:
+        # 严格大于：结束/TTL 分界那一轮本身的问答与分界时刻同一时间戳，必须一起排除
+        rows = rows.filter(Message.occurred_at > cutoff)
     message_rows = (
         rows.order_by(
             Message.occurred_at.desc(),

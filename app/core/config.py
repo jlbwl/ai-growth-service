@@ -60,6 +60,8 @@ class Settings(BaseSettings):
     wecom_kf_handoff_servicer: str = Field("", alias="WECOM_KF_HANDOFF_SERVICER")
     # 人工接管后超过该秒数"无任何互动"（客户消息或接待人员消息）则交还 AI；<=0 关闭
     wecom_kf_ai_reclaim_seconds: int = Field(7200, alias="WECOM_KF_AI_RECLAIM_SECONDS")
+    # 答疑上下文的时间窗口（秒）：超过该时长没有互动就视为新会话，不再带旧历史；<=0 关闭
+    chat_context_ttl_seconds: int = Field(1800, alias="CHAT_CONTEXT_TTL_SECONDS")
     wecom_kf_api_base: str = Field("https://qyapi.weixin.qq.com", alias="WECOM_KF_API_BASE")
 
     # 注意：本系统不持有手机号哈希密钥（PHONE_HASH_KEY）。

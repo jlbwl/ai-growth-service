@@ -56,7 +56,6 @@
           <strong id="aiChatTitle">流程答疑</strong>
           <p class="ai-chat-badge">{{ chat_badge }}</p>
         </div>
-        <button type="button" class="ai-chat-end" id="aiChatEnd">结束咨询</button>
         <button type="button" class="ai-chat-close" id="aiChatClose" aria-label="关闭流程答疑">×</button>
       </header>
       <div class="ai-chat-log" id="aiChatLog" role="log" aria-live="polite"
@@ -65,6 +64,9 @@
         {% for q in quick_questions %}
         <button type="button" class="ai-chip" data-q="{{ q }}">{{ q }}</button>
         {% endfor %}
+      </div>
+      <div class="ai-chat-restart">
+        <button type="button" class="ai-chat-restart-btn" id="aiChatRestart">🔄 重新开始</button>
       </div>
       <form class="ai-chat-form" id="aiChatForm">
         <input id="aiChatInput" type="text" maxlength="300" autocomplete="off"
