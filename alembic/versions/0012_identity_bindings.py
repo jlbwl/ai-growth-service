@@ -40,6 +40,9 @@ def upgrade() -> None:
             sa.Column("id", sa.String(length=48), primary_key=True),
             sa.Column("channel", sa.String(length=32), nullable=False),
             sa.Column("channel_user_id", sa.String(length=128), nullable=False),
+            # 大小写敏感的等值查找键；库默认 utf8mb4_unicode_ci 会忽略大小写，
+            # 而企微 external_userid 区分大小写，不能直接用 channel_user_id 做唯一键
+            sa.Column("channel_user_key", sa.String(length=64), nullable=False),
             sa.Column("promo_user_id", sa.String(length=100), nullable=False),
             sa.Column("phone_tail", sa.String(length=4), nullable=False, server_default=""),
             sa.Column("status", sa.String(length=16), nullable=False, server_default="active"),
@@ -49,7 +52,7 @@ def upgrade() -> None:
             sa.Column("created_at", sa.DateTime(), nullable=False),
             sa.Column("updated_at", sa.DateTime(), nullable=False),
             sa.UniqueConstraint(
-                "channel", "channel_user_id", name="uniq_identity_binding_channel_user"
+                "channel_user_key", name="uniq_identity_binding_channel_user_key"
             ),
             mysql_charset="utf8mb4",
             mysql_collate="utf8mb4_unicode_ci",
@@ -96,6 +99,7 @@ def upgrade() -> None:
             sa.Column("id", sa.String(length=48), primary_key=True),
             sa.Column("channel", sa.String(length=32), nullable=False),
             sa.Column("channel_user_id", sa.String(length=128), nullable=False),
+            sa.Column("channel_user_key", sa.String(length=64), nullable=False),
             sa.Column("conversation_id", sa.String(length=48), nullable=False, server_default=""),
             sa.Column("phone_message_id", sa.String(length=48), nullable=True),
             sa.Column("phone_tail", sa.String(length=4), nullable=False, server_default=""),
@@ -121,6 +125,14 @@ def upgrade() -> None:
             "ix_identity_challenges_channel_user_id",
             "identity_challenges",
             ["channel_user_id"],
+        )
+    if not _index_exists(
+        "identity_challenges", "ix_identity_challenges_channel_user_key"
+    ):
+        op.create_index(
+            "ix_identity_challenges_channel_user_key",
+            "identity_challenges",
+            ["channel_user_key"],
         )
 
 

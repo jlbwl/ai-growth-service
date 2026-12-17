@@ -462,6 +462,21 @@ def test_channels_are_isolated_even_with_same_user_key(
     assert fake.summary_calls[-1]["channel"] == "wecom_kf"
 
 
+def test_channel_user_ids_are_case_sensitive(client, db_session, fake_promo, monkeypatch):
+    """库默认 utf8mb4_unicode_ci 不区分大小写，绑定查找必须走大小写敏感的 key。"""
+    fake = FakeIdentityPromo()
+    _use_fake(monkeypatch, fake)
+    _verify(client, phone=PHONE_A, visitor="Visitor-Case-01")
+
+    data = _post(client, "我的佣金", conversation_id="", visitor="visitor-case-01").json()[
+        "data"
+    ]
+
+    assert "验证" in data["reply"]
+    assert len(fake.summary_calls) == 1
+    assert db_session.query(IdentityBinding).count() == 1
+
+
 def test_each_channel_user_only_queries_own_account(
     client, db_session, fake_promo, monkeypatch
 ):

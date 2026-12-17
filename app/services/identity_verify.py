@@ -23,6 +23,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 import threading
 import time
@@ -176,6 +177,11 @@ def binding_uid(channel: str, channel_user_id: str, conversation_id: str) -> str
     return f"conv:{conversation_id}"[:128]
 
 
+def channel_user_key(channel: str, uid: str) -> str:
+    """大小写敏感的身份键：库默认 utf8mb4_unicode_ci，不能拿原文做唯一/等值查找。"""
+    return hashlib.sha256(f"{channel}\x00{uid}".encode()).hexdigest()
+
+
 def _source_ip(channel: str, uid: str) -> str:
     """给 promo 的频控维度：不能用回环 127.0.0.1 当所有人共用的 IP 桶。"""
     return f"{channel}:{uid}"[:64]
@@ -192,7 +198,7 @@ def get_active_binding(
         db.query(IdentityBinding)
         .filter(
             IdentityBinding.channel == channel,
-            IdentityBinding.channel_user_id == channel_user_id,
+            IdentityBinding.channel_user_key == channel_user_key(channel, channel_user_id),
             IdentityBinding.status == "active",
         )
         .order_by(IdentityBinding.updated_at.desc())
@@ -233,7 +239,7 @@ def _latest_challenge(
         db.query(IdentityChallenge)
         .filter(
             IdentityChallenge.channel == channel,
-            IdentityChallenge.channel_user_id == uid,
+            IdentityChallenge.channel_user_key == channel_user_key(channel, uid),
             IdentityChallenge.status.in_(("awaiting_phone", "awaiting_code")),
         )
         .order_by(IdentityChallenge.created_at.desc(), IdentityChallenge.id.desc())
@@ -257,7 +263,7 @@ def _start_challenge(
         db.query(IdentityChallenge)
         .filter(
             IdentityChallenge.channel == channel,
-            IdentityChallenge.channel_user_id == uid,
+            IdentityChallenge.channel_user_key == channel_user_key(channel, uid),
             IdentityChallenge.status.in_(("awaiting_phone", "awaiting_code")),
         )
         .all()
@@ -269,6 +275,7 @@ def _start_challenge(
         id=_new_id("idv"),
         channel=channel,
         channel_user_id=uid,
+        channel_user_key=channel_user_key(channel, uid),
         conversation_id=conversation_id[:48],
         status="awaiting_phone",
         attempts=0,
@@ -369,7 +376,7 @@ def _upsert_binding(
         db.query(IdentityBinding)
         .filter(
             IdentityBinding.channel == channel,
-            IdentityBinding.channel_user_id == uid,
+            IdentityBinding.channel_user_key == channel_user_key(channel, uid),
         )
         .first()
     )
@@ -378,6 +385,7 @@ def _upsert_binding(
             id=_new_id("idb"),
             channel=channel,
             channel_user_id=uid,
+            channel_user_key=channel_user_key(channel, uid),
             promo_user_id=promo_user_id,
             phone_tail=phone_tail,
             status="active",

@@ -228,9 +228,10 @@ class IdentityBinding(Base):
 
     __tablename__ = "identity_bindings"
     __table_args__ = (
-        UniqueConstraint(
-            "channel", "channel_user_id", name="uniq_identity_binding_channel_user"
-        ),
+        # 唯一键用大小写敏感的 sha256(channel + \0 + channel_user_id)，
+        # 不用 (channel, channel_user_id)：库默认 utf8mb4_unicode_ci 不区分大小写，
+        # 而企微 external_userid 区分大小写，否则改个大小写就能命中别人的绑定。
+        UniqueConstraint("channel_user_key", name="uniq_identity_binding_channel_user_key"),
         {"mysql_charset": "utf8mb4", "mysql_collate": "utf8mb4_unicode_ci"},
     )
 
@@ -238,6 +239,8 @@ class IdentityBinding(Base):
     channel: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
     # 企微 external_userid / 站内 visitorId（无 visitorId 时回落 conv:<会话id>）
     channel_user_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    # sha256(f"{channel}\0{channel_user_id}")，只用于大小写敏感的等值查找与唯一约束
+    channel_user_key: Mapped[str] = mapped_column(String(64), nullable=False)
     promo_user_id: Mapped[str] = mapped_column(String(100), nullable=False)
     phone_tail: Mapped[str] = mapped_column(String(4), nullable=False, default="")
     # active / unbound
@@ -290,6 +293,7 @@ class IdentityChallenge(Base):
     id: Mapped[str] = mapped_column(String(48), primary_key=True)
     channel: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
     channel_user_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    channel_user_key: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     conversation_id: Mapped[str] = mapped_column(String(48), nullable=False, default="")
     phone_message_id: Mapped[Optional[str]] = mapped_column(String(48), nullable=True)
     phone_tail: Mapped[str] = mapped_column(String(4), nullable=False, default="")
