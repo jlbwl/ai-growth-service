@@ -2,10 +2,10 @@
   "meta": {
     "generated": true,
     "note": "自动生成，请勿手改：本文件由 scripts/export_kb.py 从知识库最新已发布快照导出，只作空库种子与内容查阅窗口。内容改动只能走 promo 管理端「AI 答疑知识库」编辑并发布，发布成功后会自动重新导出到本文件与 shared/kb_export/kb_v1.json。",
-    "kbVersion": "kb-2026-12-17.3",
-    "exportedAt": "2026-12-17T10:38:19+08:00"
+    "kbVersion": "kb-2026-12-17.4",
+    "exportedAt": "2026-12-17T19:41:44+08:00"
   },
-  "version": "kb-2026-12-17.3",
+  "version": "kb-2026-12-17.4",
   "updatedAt": "2026-12-17",
   "sources": [
     "promo-hub/docs/推广/抖音招募做单团队推广方案-2026-12.md（D0–D7 入驻 SOP、术语表、合规红线）",
