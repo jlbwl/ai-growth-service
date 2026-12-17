@@ -12,9 +12,9 @@
   否则企微工作台里这条会话不会出现在人工待接列表——转人工就等于沉底；
 - 会话一旦转人工（`conversations.status=handoff`），后续客户消息只记账不再由 AI 插话，
   等人工处理，避免"AI 和客服同时回"。
-- 每条客户消息处理前先查企微 `service_state`：1（人工接待中）只记账、3（待接入池）
-  只记账并落 `human_tasks`，两种状态都不发消息——这两种状态下 `send_msg` 会被
-  企微以 95018 拒绝，盲目发送只会产生一堆"发送失败"。
+- 每条客户消息处理前先查企微 `service_state`（官方 94669：0 未处理 / 1 由智能助手接待 /
+  2 待接入池排队 / 3 由人工接待 / 4 已结束）：只有 0、1 允许 `send_msg`；2、3 时只记账，
+  2 额外落 `human_tasks` 交人工接入，避免盲目发送导致一堆 95018。
 """
 
 from __future__ import annotations
@@ -56,14 +56,15 @@ ORIGIN_CUSTOMER = 3
 NON_TEXT_REPLY = "目前只支持文字提问，这条内容我已转给人工客服处理。"
 RATE_LIMIT_REPLY = "提问有点频繁，请稍后再发一次。"
 
-# 企微会话接待状态（service_state/get 返回值）
-SERVICE_STATE_UNTREATED = 0  # 未处理：允许 send_msg
-SERVICE_STATE_HUMAN = 1  # 人工接待中：AI 不能插话
-SERVICE_STATE_ASSISTANT = 2  # 智能助手接待中：允许 send_msg
-SERVICE_STATE_QUEUED = 3  # 待接入池：send_msg 会被拒（95018），必须走人工
+# 企微会话接待状态（service_state/get 返回值，官方《分配客服会话》94669）
+SERVICE_STATE_UNTREATED = 0  # 未处理：新会话，允许 send_msg
+SERVICE_STATE_ASSISTANT = 1  # 由智能助手接待：允许 send_msg
+SERVICE_STATE_QUEUED = 2  # 待接入池排队中：不允许 send_msg，只能转指定接待人员
+SERVICE_STATE_HUMAN = 3  # 由人工接待：不允许 send_msg（可转接/结束会话）
+SERVICE_STATE_ENDED = 4  # 已结束/未开始：不允许 API 变更，客户再发消息回到 0
 SERVICE_STATE_UNKNOWN = -1  # 查询失败：不因此拦消息，靠 95018 兜底
 
-# send_msg 在 state=1/3 时返回的 errcode（不在官方错误码表内，实测返回）
+# send_msg 在 state=2/3 时返回的 errcode（官方错误码表未收录，实测返回）
 ERRCODE_SESSION_STATUS_INVALID = 95018
 
 # _safe_send 的三种结果
@@ -294,8 +295,8 @@ def _handle_row(
         return _mark(db, row, "skipped", "handoff")
 
     if state in (SERVICE_STATE_HUMAN, SERVICE_STATE_QUEUED):
-        # 状态守卫：客户已经在人工手里（1）或在待接入池排队（3），这时发任何消息
-        # 都会被企微拒绝（95018）。只记账，并且把待办落到人工队列，AI 不插话。
+        # 状态守卫：人工接待中（3）或在待接入池排队（2）时，send_msg 会被企微
+        # 以 95018 拒绝。只记账；排队的会话还要落一条 human_tasks，由人工接入。
         _record_inbound(db, conv, row, when)
         if state == SERVICE_STATE_QUEUED:
             _write_human_task(db, conv, row, "service_state_queued")
@@ -308,7 +309,7 @@ def _handle_row(
         _safe_send(client, row, NON_TEXT_REPLY)
         _safe_trans_to_human(client, row)
         return _mark(db, row, "done")
-    return _handle_text(db, client, row, conv, model, state)
+    return _handle_text(db, client, row, conv, model)
 
 
 def _handle_event(
@@ -342,7 +343,6 @@ def _handle_text(
     row: WeComKfInbound,
     conv: Conversation,
     model: Optional[ChatModel],
-    state: int,
 ) -> str:
     model = model or get_chat_model()
     try:
@@ -364,11 +364,6 @@ def _handle_text(
         return _mark(db, row, "done", "invalid_payload")
 
     outcome = _safe_send(client, row, result.reply)
-    if outcome == SEND_SESSION_INVALID and state == SERVICE_STATE_UNTREATED:
-        # state=0 时偶发"状态机还没就绪"：转智能助手接待后补发一次。
-        # 95018 表示上一条确实没投递出去，补发不会让客户收到两条。
-        if _trans_to_assistant(client, row):
-            outcome = _safe_send(client, row, result.reply)
 
     if outcome == SEND_SESSION_INVALID:
         # 会话已被人工接管/排队：不发、不重试，本条按 skipped 记（不是失败）
@@ -432,17 +427,6 @@ def _write_human_task(
     db.commit()
 
 
-def _trans_to_assistant(client: WeComKfClient, row: WeComKfInbound) -> bool:
-    try:
-        client.trans_service_state(
-            row.external_userid, row.open_kfid, SERVICE_STATE_ASSISTANT
-        )
-        return True
-    except WeComKfError as exc:
-        logger.warning("[kf] 转智能助手接待失败 msgid=%s err=%s", row.msgid, str(exc)[:80])
-        return False
-
-
 def _handoff(
     db: Session,
     conv: Conversation,
@@ -474,10 +458,11 @@ def _safe_send(client: WeComKfClient, row: WeComKfInbound, text: str) -> str:
 
 
 def _safe_trans_to_human(client: WeComKfClient, row: WeComKfInbound) -> None:
-    """转入人工：优先指定接待人（state=1），否则进待接入池（state=3）。失败只告警。"""
+    """转入人工：指定接待人则 trans(3, servicer)（target=3 时 servicer 必填），
+    否则进待接入池 trans(2)。失败只告警。"""
     settings = get_settings()
     servicer = (settings.wecom_kf_handoff_servicer or "").strip()
-    state = 1 if servicer else 3
+    state = SERVICE_STATE_HUMAN if servicer else SERVICE_STATE_QUEUED
     try:
         client.trans_service_state(row.external_userid, row.open_kfid, state, servicer)
     except WeComKfError as exc:
