@@ -219,8 +219,12 @@ python -m scripts.backfill_events --apply --mapping order_phone_hash.json
 
 两条收回阈值都可配；`WECOM_KF_AI_RECLAIM_SECONDS <= 0` 是总开关（整体关闭）；
 `WECOM_KF_HANDOFF_GRACE_SECONDS <= 0` 表示不宽限、立即转人工。
-落地页（h5）不走这套，仍用「重新开始」按钮。实现见 `wecom_kf_flow.reclaim_idle_handoffs` /
-`promote_pending_handoffs` 与 `conversation_state.reset_conversation_to_ai`。
+落地页（h5）没有「重新开始」按钮，也不走这套：结束本次咨询直接在聊天里发「结束咨询」
+（或「结束会话」「不聊了」「先这样吧」等，规则见 `ai_guard.CLOSE_REQUEST_PATTERN`），
+回一句确认话术后清空本轮上下文；不主动结束的话，超过 `CHAT_CONTEXT_TTL_SECONDS`
+（默认 1800s）没有互动即视为新会话，旧消息不再带进模型。实现见
+`wecom_kf_flow.reclaim_idle_handoffs` / `promote_pending_handoffs`、
+`conversation_state.reset_conversation_to_ai` 与 `ai_chat.recent_history`。
 
 **可追溯**：每次问答落一条 `ai_traces`（traceId、命中知识条目 id、知识库版本 `kb_version`、top_score、拦截阶段与原因、
 是否转人工、耗时、模型、模式），入站/出站消息共用 `messages.trace_id`；问题入库前手机号打码，
