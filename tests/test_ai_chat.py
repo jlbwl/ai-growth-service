@@ -557,6 +557,14 @@ def test_contextual_reference_short_text_goes_to_model(client, db_session, live_
     assert _traces(db_session)[-1].guard_stage == "ok"
 
 
+@pytest.mark.parametrize(
+    "text", ["如何做单", "尾款怎么结", "限三是什么意思", "交单报错怎么办", "订单怎么来"]
+)
+def test_short_business_question_is_not_treated_as_follow_up(text: str) -> None:
+    """短的业务问题（哪怕只有四个字）是独立问题：有历史时也不能当成"接着上一句"。"""
+    assert ai_guard.is_contextual_short(text) is False
+
+
 def test_clarify_reply_only_echoes_known_title() -> None:
     assert ai_guard.clarify_reply() == ai_guard.CLARIFY_PLAIN
     hinted = ai_guard.clarify_reply("怎么交单")
