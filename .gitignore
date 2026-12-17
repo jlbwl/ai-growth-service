@@ -14,6 +14,10 @@ venv/
 .env.*
 !.env.example
 
+# 临时探针/调试脚本（常含明文密钥，绝不入库）
+.probe_*
+*.probe_*
+
 # 本地数据
 *.sqlite3
 *.db
