@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator
@@ -14,6 +15,7 @@ from typing import Any, AsyncIterator
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.responses import Response
 
 from app.api import chat, health, internal_kb, internal_leads, leads, wecom
 from app.core.config import get_settings
@@ -69,6 +71,26 @@ def create_app() -> FastAPI:
     app.include_router(internal_kb.router)
     app.include_router(internal_leads.router)
     app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="static")
+
+    @app.middleware("http")
+    async def static_cache_headers(
+        request: Request, call_next: Callable[[Request], Awaitable[Response]]
+    ) -> Response:
+        """静态资源缓存策略：带 ?v= 指纹的长缓存，不带指纹的每次校验。
+
+        模板已给 style.css / chat.js / lead_form.js 加内容指纹；这样内容一变 URL 就变，
+        老用户不会继续用旧缓存，也不需要手动强刷。没有指纹的旧链接仍走 ETag 校验，
+        不会把过期文件长期留在浏览器里。
+        """
+        response = await call_next(request)
+        # 线上 uvicorn 以 --root-path /growth-api 运行，scope["path"] 会带前缀
+        # （/growth-api/static/style.css），不能用 startswith("/static/") 判断。
+        if "/static/" in request.scope.get("path", ""):
+            if request.query_params.get("v"):
+                response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+            else:
+                response.headers["Cache-Control"] = "no-cache"
+        return response
 
     @app.exception_handler(AppError)
     async def handle_app_error(_request: Request, exc: AppError) -> JSONResponse:  # noqa: ANN001

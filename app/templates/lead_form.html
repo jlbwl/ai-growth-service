@@ -5,7 +5,7 @@
   <meta name="viewport"
         content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
   <title>名额登记</title>
-  <link rel="stylesheet" href="{{ base_path }}/static/style.css" />
+  <link rel="stylesheet" href="{{ base_path }}/static/style.css?v={{ asset_version }}" />
 </head>
 <body>
   <main class="card">
@@ -40,7 +40,7 @@
     {% endif %}
   </main>
 
-  <div class="ai-chat" id="aiChat"
+  <div class="ai-chat{% if chat_mode != 'live' %} is-demo{% endif %}" id="aiChat"
        data-endpoint="{{ base_path }}/api/chat/messages"
        data-stream-endpoint="{{ base_path }}/api/chat/messages/stream"
        data-close-endpoint="{{ base_path }}/api/chat/close"
@@ -48,16 +48,41 @@
        data-mode="{{ chat_mode }}"
        data-greeting="{{ chat_greeting }}">
     <button type="button" class="ai-chat-toggle" id="aiChatToggle" aria-expanded="false"
-            aria-haspopup="dialog" aria-controls="aiChatPanel">流程答疑</button>
+            aria-haspopup="dialog" aria-controls="aiChatPanel">
+      <svg class="ai-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+        <path d="M20.5 11.6a7.9 7.9 0 0 1-8.5 7.9 9 9 0 0 1-2.6-.5L5 20.5l1.2-3.5a7.7 7.7 0 0 1-1.7-4.8 7.9 7.9 0 0 1 8.5-7.9 7.9 7.9 0 0 1 7.5 7.3Z"
+              fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" />
+        <path d="M8.6 9.9h6.8M8.6 13.1h4.4" fill="none" stroke="currentColor" stroke-width="1.5"
+              stroke-linecap="round" />
+      </svg>
+      <span>流程答疑</span>
+    </button>
     <section class="ai-chat-panel" id="aiChatPanel" hidden
              role="dialog" aria-modal="false"
              aria-labelledby="aiChatTitle" aria-describedby="aiChatNote">
       <header class="ai-chat-head">
-        <div>
-          <strong id="aiChatTitle">流程答疑</strong>
-          <p class="ai-chat-badge">{{ chat_badge }}</p>
+        <div class="ai-chat-identity">
+          <span class="ai-brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 24 24" focusable="false">
+              <circle cx="12" cy="12" r="8.4" fill="none" stroke="currentColor" stroke-width="1.4" />
+              <path d="M8.8 8.2 12 15.6l3.2-7.4M9.2 12.3h5.6M9.2 14.2h5.6" fill="none" stroke="currentColor"
+                    stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </span>
+          <div class="ai-chat-who">
+            <strong id="aiChatTitle">金卢比网络<span class="ai-chat-topic">入驻答疑</span></strong>
+            <p class="ai-chat-badge">
+              <span class="ai-status-dot" aria-hidden="true"></span>
+              <span>{{ chat_badge }}</span>
+            </p>
+          </div>
         </div>
-        <button type="button" class="ai-chat-close" id="aiChatClose" aria-label="关闭流程答疑">×</button>
+        <button type="button" class="ai-chat-close" id="aiChatClose" aria-label="关闭流程答疑">
+          <svg class="ai-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+            <path d="m7.5 7.5 9 9m0-9-9 9" fill="none" stroke="currentColor" stroke-width="1.7"
+                  stroke-linecap="round" />
+          </svg>
+        </button>
       </header>
       <div class="ai-chat-log" id="aiChatLog" role="log" aria-live="polite"
            aria-label="答疑对话记录" tabindex="0"></div>
@@ -67,7 +92,15 @@
         {% endfor %}
       </div>
       <div class="ai-chat-restart">
-        <button type="button" class="ai-chat-restart-btn" id="aiChatRestart">🔄 重新开始</button>
+        <button type="button" class="ai-chat-restart-btn" id="aiChatRestart">
+          <svg class="ai-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+            <path d="M18.4 9.2A6.9 6.9 0 1 0 19 13.4" fill="none" stroke="currentColor" stroke-width="1.5"
+                  stroke-linecap="round" />
+            <path d="M18.7 5.6v4.1h-4.1" fill="none" stroke="currentColor" stroke-width="1.5"
+                  stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          <span>重新开始</span>
+        </button>
       </div>
       <form class="ai-chat-form" id="aiChatForm">
         <input id="aiChatInput" type="text" maxlength="300" autocomplete="off"
@@ -78,8 +111,8 @@
     </section>
   </div>
 
-  <script src="{{ base_path }}/static/chat.js" defer></script>
+  <script src="{{ base_path }}/static/chat.js?v={{ asset_version }}" defer></script>
   <!-- 不得写回内联脚本：线上 CSP 为 script-src 'self'（无 unsafe-inline），内联会被拦 -->
-  <script src="{{ base_path }}/static/lead_form.js" defer></script>
+  <script src="{{ base_path }}/static/lead_form.js?v={{ asset_version }}" defer></script>
 </body>
 </html>

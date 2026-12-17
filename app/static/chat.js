@@ -60,11 +60,56 @@
     log.scrollTop = log.scrollHeight;
   }
 
+  function formatTime() {
+    var now = new Date();
+    var hh = ('0' + now.getHours()).slice(-2);
+    var mm = ('0' + now.getMinutes()).slice(-2);
+    return hh + ':' + mm;
+  }
+
+  // 复用头部品牌标识：同源内联 SVG，不引第三方图标字体
+  var brandSvg = document.querySelector('.ai-brand-mark svg');
+
+  // AI 消息带品牌标识与名称；用户消息只留时间，气泡右对齐
   function addBubble(text, who) {
+    var row = document.createElement('div');
+    row.className = 'ai-msg ai-msg-' + who;
+    if (who === 'bot') {
+      var avatar = document.createElement('span');
+      avatar.className = 'ai-avatar';
+      avatar.setAttribute('aria-hidden', 'true');
+      if (brandSvg) {
+        avatar.appendChild(brandSvg.cloneNode(true));
+      } else {
+        avatar.textContent = '金';
+      }
+      row.appendChild(avatar);
+    }
+
+    var body = document.createElement('div');
+    body.className = 'ai-msg-body';
+
+    var meta = document.createElement('div');
+    meta.className = 'ai-msg-meta';
+    if (who === 'bot') {
+      var name = document.createElement('span');
+      name.className = 'ai-msg-name';
+      name.textContent = '金卢比小助手';
+      meta.appendChild(name);
+    }
+    var time = document.createElement('time');
+    time.className = 'ai-msg-time';
+    time.textContent = formatTime();
+    meta.appendChild(time);
+    body.appendChild(meta);
+
     var el = document.createElement('div');
     el.className = 'ai-bubble ai-bubble-' + who;
     el.textContent = text;
-    log.appendChild(el);
+    body.appendChild(el);
+    row.appendChild(body);
+
+    log.appendChild(row);
     scrollToBottom();
     return el;
   }

@@ -153,3 +153,37 @@ def test_chat_js_switches_modal_semantics_for_sheet(client) -> None:
     assert "aria-modal" in js
     assert "chat-open" in js
     assert "trapFocus" in js
+
+
+def test_static_assets_are_versioned_and_cached_by_fingerprint(client) -> None:
+    """静态资源必须带内容指纹：内容一变 URL 就变，老用户不用强刷。
+
+    带 ?v= 的指纹 URL 允许长缓存；没有指纹的旧链接只能 no-cache 校验，
+    避免浏览器按启发式规则长期保留旧文件。
+    """
+    html = client.get("/p/test-p1?ch=douyin").text
+    assert "/static/style.css?v=" in html
+    assert "/static/chat.js?v=" in html
+    assert "/static/lead_form.js?v=" in html
+
+    versioned = client.get("/static/style.css?v=fingerprint")
+    assert versioned.status_code == 200
+    assert "immutable" in versioned.headers["cache-control"]
+
+    bare = client.get("/static/style.css")
+    assert bare.status_code == 200
+    assert bare.headers["cache-control"] == "no-cache"
+
+    # 落地页 HTML 不缓存：发布后立刻拿到新指纹，不需要用户强刷
+    html_resp = client.get("/p/test-p1?ch=douyin")
+    assert html_resp.headers["cache-control"] == "no-store"
+
+    # 线上 uvicorn 以 --root-path /growth-api 运行：scope["path"] 带前缀时也必须命中
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+
+    with TestClient(app, root_path="/growth-api") as rooted:
+        prefixed = rooted.get("/growth-api/static/style.css?v=fingerprint")
+    assert prefixed.status_code == 200
+    assert "immutable" in prefixed.headers["cache-control"]

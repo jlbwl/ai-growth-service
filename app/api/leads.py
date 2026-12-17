@@ -18,6 +18,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.templating import Jinja2Templates
 from sqlalchemy.orm import Session
 
+from app.core.assets import ASSET_VERSION
 from app.core.clock import now_cn
 from app.core.config import get_settings
 from app.core.consent import CONSENT_TEXT, CONSENT_TEXT_HASH, CONSENT_VERSION
@@ -32,7 +33,7 @@ from app.core.signing import (
     resolve_sign,
 )
 from app.db.session import get_db
-from app.services.ai_chat import GREETING_DEMO, GREETING_LIVE, QUICK_QUESTIONS
+from app.services.ai_chat import GREETING_DEMO, QUICK_QUESTIONS
 from app.services.leads import ConsentInput, create_lead
 from app.services.promo_client import PromoClient
 
@@ -42,6 +43,11 @@ TEMPLATES_DIR = Path(__file__).resolve().parent.parent / "templates"
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 
 CHANNELS = {"douyin", "xiaohongshu", "tieba", "wecom", "referral", "other"}
+
+# 落地页开场白：只用于 H5 对话框的品牌口吻；企微客服仍用 ai_chat.GREETING_LIVE
+H5_GREETING_LIVE = (
+    "你好，我是金卢比网络的入驻小助手。做单流程、材料准备、驳回处理、审核进度，都可以直接问我。"
+)
 
 logger = get_logger(__name__)
 
@@ -89,6 +95,8 @@ def _render(request: Request, campaign_id: str, channel: str, *, error: str = ""
         "lead_form.html",
         {
             "base_path": get_settings().public_base_path,
+            # 静态资源内容指纹：URL 随内容变化，老用户不必强刷
+            "asset_version": ASSET_VERSION,
             "campaign_id": campaign_id,
             "channel": channel,
             "consent_text": CONSENT_TEXT,
@@ -101,10 +109,12 @@ def _render(request: Request, campaign_id: str, channel: str, *, error: str = ""
             # 答疑框：模式在服务端定，前端只负责渲染，不暴露任何密钥
             "chat_mode": chat_mode,
             "chat_badge": "AI 在线" if chat_mode == "live" else "演示模式：AI 暂未开启，可转人工",
-            "chat_greeting": GREETING_LIVE if chat_mode == "live" else GREETING_DEMO,
+            "chat_greeting": H5_GREETING_LIVE if chat_mode == "live" else GREETING_DEMO,
             "quick_questions": QUICK_QUESTIONS,
         },
         status_code=status_code,
+        # 页面 HTML 不缓存：保证静态资源指纹能随发布立即生效，老用户不需要强刷
+        headers={"Cache-Control": "no-store"},
     )
 
 

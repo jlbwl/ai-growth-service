@@ -51,17 +51,56 @@ button:disabled { background: #c7d2fe; cursor: not-allowed; }
 .error { color: #dc2626; font-size: 14px; margin: 0 0 12px; overflow-wrap: anywhere; }
 .tiny { color: #6b7280; font-size: 14px; margin: 16px 0 0; line-height: 1.6; overflow-wrap: anywhere; }
 
-/* ---- 站内 AI 答疑 ---- */
+/* ---- 站内 AI 答疑：金卢比品牌视觉 ----
+   令牌取自 promo 用户端 styles/theme.scss（暖米白纸色 + 墨棕主色 + 金铜点缀），
+   只作用于对话区，不改留资表单；不引入第三方字体/图标，图标全部内联 SVG。 */
+.ai-chat {
+  --ai-paper: #f8f5ef;
+  --ai-paper-2: #f3eee4;
+  --ai-surface: #ffffff;
+  --ai-ink: #241c14;
+  --ai-ink-2: #57493a;
+  --ai-muted: #756a5b;
+  --ai-faint: #a2957f;
+  --ai-line: #e6ddce;
+  --ai-line-soft: #f1ebe1;
+  --ai-brand: #8a5222;
+  --ai-brand-deep: #6b3d17;
+  --ai-gold: #b4863f;
+  --ai-gold-soft: #ebd9b8;
+  --ai-on-brand: #fff8ed;
+  --ai-success: #3f6b4a;
+  --ai-warn: #8c5b17;
+  --ai-mast: linear-gradient(150deg, #fcf8f0 0%, #f5ebd9 55%, #efe0c6 100%);
+  --ai-r-md: 12px;
+  --ai-r-full: 999px;
+  --ai-shadow-card: 0 6px 16px -14px rgba(60, 45, 25, 0.35);
+  --ai-shadow-pop: 0 18px 44px -20px rgba(36, 28, 20, 0.28);
+  --ai-duration: 180ms;
+  --ai-ease: cubic-bezier(0.2, 0.7, 0.2, 1);
+}
+.ai-icon { width: 18px; height: 18px; flex: none; display: block; }
+
 .ai-chat-toggle {
   position: fixed;
   right: calc(20px + env(safe-area-inset-right));
   bottom: calc(20px + env(safe-area-inset-bottom));
   z-index: 20;
-  width: auto; padding: 12px 18px; font-size: 15px; font-weight: 600;
-  border-radius: 999px; box-shadow: 0 6px 18px rgba(37, 99, 235, 0.28);
-  min-height: 44px;
+  width: auto; min-height: 44px; padding: 10px 16px;
+  display: inline-flex; align-items: center; gap: 7px;
+  font-size: 15px; font-weight: 600; letter-spacing: 0.02em;
+  color: var(--ai-on-brand);
+  background: linear-gradient(145deg, #9a6530 0%, #7c4719 52%, #6b3d17 100%);
+  border: 1px solid rgba(255, 248, 237, 0.16);
+  border-radius: var(--ai-r-full);
+  box-shadow: 0 10px 24px -12px rgba(107, 61, 23, 0.75), 0 2px 6px rgba(107, 61, 23, 0.16);
+  transition: transform var(--ai-duration) var(--ai-ease), background var(--ai-duration) var(--ai-ease),
+    box-shadow var(--ai-duration) var(--ai-ease);
 }
-.ai-chat-toggle.is-open { background: #1e40af; }
+.ai-chat-toggle:active { transform: scale(0.96); }
+.ai-chat-toggle.is-open { background: #6b3d17; box-shadow: 0 6px 16px -10px rgba(107, 61, 23, 0.7); }
+.ai-chat-toggle:focus-visible { outline: 2px solid var(--ai-gold); outline-offset: 2px; }
+
 .ai-chat-panel {
   /* 面板底边：无键盘时给悬浮按钮留位，键盘弹出时贴住键盘上沿（见 body.kb-open） */
   --panel-bottom: calc(76px + env(safe-area-inset-bottom));
@@ -71,58 +110,171 @@ button:disabled { background: #c7d2fe; cursor: not-allowed; }
   z-index: 19;
   width: min(92vw, 360px);
   /* 用 dvh 而不是 vh：iOS 的 vh 不随地址栏/键盘变化，会把输入区顶到视口外 */
-  height: min(70dvh, 480px);
+  height: min(70dvh, 560px);
   max-height: calc(100dvh - var(--panel-bottom) - var(--kb-inset, 0px) - env(safe-area-inset-top) - 12px);
   display: flex; flex-direction: column; gap: 8px;
-  background: #fff; border-radius: 16px; padding: 14px;
-  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.16);
+  padding: 0 0 14px;
+  background: var(--ai-paper);
+  border: 1px solid rgba(230, 221, 206, 0.9);
+  border-radius: 16px;
+  box-shadow: 0 12px 32px rgba(36, 28, 20, 0.18), var(--ai-shadow-pop);
   /* 内部长内容（长 URL、长号码）不得把面板顶宽；滚动只发生在日志区 */
   overflow: hidden;
   overscroll-behavior: contain;
 }
 body.kb-open .ai-chat-panel { --panel-bottom: calc(8px + env(safe-area-inset-bottom)); }
 .ai-chat-panel[hidden] { display: none; }
-.ai-chat-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
-.ai-chat-head strong { font-size: 16px; }
-.ai-chat-badge { margin: 2px 0 0; font-size: 14px; color: #6b7280; overflow-wrap: anywhere; }
+
+/* 头部：品牌标识 + 名称 + 在线状态，浅色主视觉与 promo 首页同一套渐变 */
+.ai-chat-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 14px;
+  background: var(--ai-mast);
+  border-bottom: 1px solid var(--ai-line);
+}
+.ai-chat-identity { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.ai-brand-mark {
+  flex: none; width: 40px; height: 40px;
+  display: grid; place-items: center;
+  color: #fdf3e2;
+  background: radial-gradient(120% 120% at 30% 20%, #a9713a 0%, #8a5222 52%, #6b3d17 100%);
+  border-radius: 50%;
+  box-shadow: inset 0 0 0 1px rgba(255, 240, 214, 0.4), 0 3px 8px -4px rgba(107, 61, 23, 0.7);
+}
+.ai-brand-mark svg { width: 26px; height: 26px; display: block; }
+.ai-chat-who { min-width: 0; }
+.ai-chat-who strong {
+  display: flex; align-items: center; gap: 8px;
+  font-size: 17px; font-weight: 700; line-height: 1.25; letter-spacing: 0.01em;
+  color: var(--ai-ink); white-space: nowrap;
+}
+.ai-chat-topic {
+  padding-left: 8px;
+  border-left: 1px solid var(--ai-line);
+  font-size: 12px; font-weight: 500; letter-spacing: 0.06em;
+  color: var(--ai-brand);
+}
+.ai-chat-badge {
+  display: flex; align-items: center; gap: 6px;
+  margin: 3px 0 0;
+  font-size: 12px; line-height: 1.4; color: var(--ai-muted);
+  overflow-wrap: anywhere;
+}
+.ai-status-dot {
+  flex: none; width: 6px; height: 6px; border-radius: 50%;
+  background: var(--ai-success);
+  box-shadow: 0 0 0 3px rgba(63, 107, 74, 0.14);
+}
+.ai-chat.is-demo .ai-status-dot {
+  background: var(--ai-warn);
+  box-shadow: 0 0 0 3px rgba(140, 91, 23, 0.16);
+}
 .ai-chat-close {
   flex: none; width: 44px; height: 44px; padding: 0;
   display: inline-flex; align-items: center; justify-content: center;
-  font-size: 22px; line-height: 1;
-  color: #6b7280; background: #f3f4f6; border-radius: 50%; box-shadow: none;
+  color: var(--ai-ink-2);
+  background: rgba(255, 255, 255, 0.72);
+  border: 1px solid var(--ai-line);
+  border-radius: 50%; box-shadow: none;
+  transition: background var(--ai-duration) var(--ai-ease), color var(--ai-duration) var(--ai-ease),
+    border-color var(--ai-duration) var(--ai-ease);
 }
+.ai-chat-close .ai-icon { width: 20px; height: 20px; }
+.ai-chat-close:active { background: var(--ai-paper-2); }
+.ai-chat-close:focus-visible { outline: 2px solid var(--ai-gold); outline-offset: 2px; }
+
 .ai-chat-restart {
-  display: flex; justify-content: flex-end; padding: 0 2px 6px;
+  display: flex; justify-content: flex-end; margin: 0 14px;
 }
 .ai-chat-restart-btn {
-  height: 30px; padding: 0 12px; font-size: 12px; line-height: 1;
-  color: #4b5563; background: #f3f4f6; border-radius: 999px; box-shadow: none;
+  position: relative;
+  width: auto; height: 30px; min-height: 0; padding: 0 12px 0 10px;
+  display: inline-flex; align-items: center; gap: 5px;
+  font-size: 12px; line-height: 1; color: var(--ai-muted);
+  background: transparent;
+  border: 1px solid var(--ai-line);
+  border-radius: var(--ai-r-full); box-shadow: none;
+  transition: color var(--ai-duration) var(--ai-ease), border-color var(--ai-duration) var(--ai-ease),
+    background var(--ai-duration) var(--ai-ease);
 }
+/* 视觉 30px，点击热区补到 44px */
+.ai-chat-restart-btn::after { content: ''; position: absolute; inset: -7px -2px; }
+.ai-chat-restart-btn .ai-icon { width: 13px; height: 13px; }
+.ai-chat-restart-btn:active { color: var(--ai-brand-deep); border-color: var(--ai-gold-soft); background: var(--ai-paper-2); }
+.ai-chat-restart-btn:focus-visible { outline: 2px solid var(--ai-gold); outline-offset: 2px; }
+
 .ai-system {
-  align-self: center; max-width: 88%; padding: 4px 10px;
-  font-size: 12px; color: #6b7280; background: #f3f4f6; border-radius: 999px;
+  align-self: center; max-width: 88%; padding: 4px 12px;
+  font-size: 12px; line-height: 1.6; text-align: center;
+  color: var(--ai-brand-deep);
+  background: rgba(235, 217, 184, 0.42);
+  border: 1px solid var(--ai-gold-soft);
+  border-radius: var(--ai-r-full);
 }
 .ai-chat-log {
   /* min-height:0 是 flex 子项能真正滚动的必要条件，否则长对话会把输入区顶出面板 */
-  flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 8px;
-  padding: 4px 2px; font-size: 14px; line-height: 1.6;
+  flex: 1; min-height: 0; overflow-y: auto;
+  display: flex; flex-direction: column; gap: 14px;
+  margin: 4px 14px 0;
+  padding: 2px;
+  font-size: 14px; line-height: 1.65;
   overscroll-behavior: contain; -webkit-overflow-scrolling: touch;
 }
+.ai-msg { display: flex; align-items: flex-start; gap: 8px; }
+.ai-msg-bot { align-self: flex-start; max-width: 100%; }
+.ai-msg-user { justify-content: flex-end; }
+.ai-avatar {
+  flex: none; width: 28px; height: 28px; margin-top: 1px;
+  display: grid; place-items: center;
+  color: var(--ai-brand);
+  background: var(--ai-surface);
+  border: 1px solid var(--ai-line);
+  border-radius: 50%;
+  box-shadow: var(--ai-shadow-card);
+}
+.ai-avatar svg { width: 18px; height: 18px; display: block; }
+.ai-msg-body { display: flex; flex-direction: column; gap: 4px; min-width: 0; max-width: calc(100% - 36px); }
+.ai-msg-user .ai-msg-body { max-width: 85%; align-items: flex-end; }
+.ai-msg-meta {
+  display: flex; align-items: baseline; gap: 6px; padding: 0 2px;
+  font-size: 11px; line-height: 1; color: var(--ai-faint);
+  letter-spacing: 0.02em; font-variant-numeric: tabular-nums;
+}
+.ai-msg-name { color: var(--ai-brand); font-weight: 600; letter-spacing: 0.03em; }
+.ai-msg-user .ai-msg-meta { justify-content: flex-end; }
 .ai-bubble {
-  max-width: 88%; padding: 8px 11px; border-radius: 12px;
+  max-width: 100%; padding: 9px 12px;
+  border-radius: 4px 14px 14px 14px;
   white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word;
 }
-.ai-bubble-bot { align-self: flex-start; background: #f3f4f6; color: #1f2329; }
-.ai-bubble-user { align-self: flex-end; background: #2563eb; color: #fff; }
-.ai-handoff { display: flex; align-items: center; gap: 8px; font-size: 14px; color: #6b7280; }
+.ai-bubble-bot {
+  color: var(--ai-ink);
+  background: var(--ai-surface);
+  border: 1px solid var(--ai-line);
+  box-shadow: 0 1px 2px rgba(60, 45, 25, 0.06);
+}
+.ai-bubble-user {
+  color: var(--ai-on-brand);
+  background: linear-gradient(150deg, #9a6530 0%, #7e4919 60%, #6b3d17 100%);
+  border-radius: 14px 4px 14px 14px;
+  box-shadow: 0 4px 12px -8px rgba(107, 61, 23, 0.85);
+}
+.ai-handoff {
+  display: flex; align-items: center; gap: 8px;
+  margin-left: 36px;
+  font-size: 13px; color: var(--ai-muted);
+}
 .ai-handoff button {
-  width: auto; min-height: 44px; padding: 10px 16px; font-size: 14px; font-weight: 600;
-  background: #eff6ff; color: #2563eb; border-radius: 999px;
+  width: auto; min-height: 44px; padding: 10px 16px; font-size: 13px; font-weight: 600;
+  color: var(--ai-brand); background: var(--ai-surface);
+  border: 1px solid var(--ai-gold-soft); border-radius: 999px;
+  box-shadow: var(--ai-shadow-card);
   display: inline-flex; align-items: center;
 }
+.ai-handoff button:active { background: var(--ai-paper-2); }
 .ai-chat-quick {
   /* 单行横向滚动：6 个 chip 换行会占 3 行，短视口下把输入区挤没 */
-  display: flex; gap: 6px; overflow-x: auto; padding-bottom: 2px;
+  display: flex; gap: 8px; overflow-x: auto; margin: 0 14px; padding-bottom: 2px;
   scroll-snap-type: x proximity; -webkit-overflow-scrolling: touch;
   scrollbar-width: none;
   /* 右侧渐隐：让"被截断"看起来是可滑动的提示，而不是布局坏了 */
@@ -131,23 +283,50 @@ body.kb-open .ai-chat-panel { --panel-bottom: calc(8px + env(safe-area-inset-bot
 }
 .ai-chat-quick::-webkit-scrollbar { display: none; }
 .ai-chip {
-  flex: none; width: auto; min-height: 44px; padding: 11px 14px;
+  flex: none; width: auto; min-height: 44px; padding: 10px 14px;
   display: inline-flex; align-items: center; scroll-snap-align: start;
-  font-size: 14px; font-weight: 500;
-  color: #374151; background: #f9fafb; border: 1px solid #e5e7eb; border-radius: 999px;
+  font-size: 13px; font-weight: 500;
+  color: var(--ai-ink-2); background: var(--ai-surface);
+  border: 1px solid var(--ai-line); border-radius: var(--ai-r-full);
+  box-shadow: 0 1px 1px rgba(60, 45, 25, 0.04);
+  transition: color var(--ai-duration) var(--ai-ease), border-color var(--ai-duration) var(--ai-ease),
+    background var(--ai-duration) var(--ai-ease);
 }
-.ai-chat-form { display: flex; gap: 8px; }
+.ai-chip:active { background: var(--ai-paper-2); border-color: var(--ai-gold-soft); }
+.ai-chip:focus-visible { outline: 2px solid var(--ai-gold); outline-offset: 2px; }
+.ai-chat-form { display: flex; gap: 8px; margin: 0 14px; }
 .ai-chat-form input {
   /* 16px 是 iOS「不自动放大」的硬门槛；min-width:0 防止 input 的固有宽度把发送键挤出面板 */
   flex: 1; min-width: 0; padding: 11px 12px; font-size: 16px;
-  border: 1px solid #d1d5db; border-radius: 10px; outline: none;
+  color: var(--ai-ink);
+  background: var(--ai-surface);
+  border: 1px solid var(--ai-line); border-radius: var(--ai-r-md);
+  outline: none;
+  box-shadow: inset 0 1px 2px rgba(60, 45, 25, 0.05);
+  transition: border-color var(--ai-duration) var(--ai-ease), box-shadow var(--ai-duration) var(--ai-ease);
 }
-.ai-chat-form input:focus { border-color: #2563eb; }
+.ai-chat-form input::placeholder { color: var(--ai-faint); }
+.ai-chat-form input:focus {
+  border-color: var(--ai-gold);
+  box-shadow: 0 0 0 3px rgba(180, 134, 63, 0.16);
+}
 .ai-chat-form button {
   flex: none; width: 64px; min-height: 44px; padding: 11px 0;
-  font-size: 16px; border-radius: 10px;
+  font-size: 16px; font-weight: 600; letter-spacing: 0.04em;
+  color: var(--ai-on-brand);
+  background: linear-gradient(150deg, #9a6530 0%, #7e4919 60%, #6b3d17 100%);
+  border: 0; border-radius: var(--ai-r-md);
+  box-shadow: 0 6px 14px -10px rgba(107, 61, 23, 0.9);
 }
-.ai-chat-note { margin: 0; font-size: 14px; color: #6b7280; line-height: 1.5; overflow-wrap: anywhere; }
+.ai-chat-form button:disabled {
+  color: rgba(255, 248, 237, 0.85);
+  background: #cbb79a; box-shadow: none; cursor: progress;
+}
+.ai-chat-form button:focus-visible { outline: 2px solid var(--ai-gold); outline-offset: 2px; }
+.ai-chat-note {
+  margin: 0 14px;
+  font-size: 12px; color: var(--ai-faint); line-height: 1.55; overflow-wrap: anywhere;
+}
 
 /* 键盘弹出 / 视口很矮时，快捷问题与说明行让位给对话区和输入行，
    否则面板的固定高度装不下 head+chips+form+note，输入区会被裁掉 */
@@ -179,18 +358,30 @@ body.kb-open .ai-chat-note { display: none; }
        输入行靠 padding-bottom 抬到键盘上沿之上 */
     height: 100dvh;
     max-height: none;
+    border: 0;
     border-radius: 0;
     box-shadow: none;
     z-index: 30;
+    padding: 0 0 calc(12px + env(safe-area-inset-bottom));
+  }
+  /* 各区块统一按安全区留边：头部铺满浅色主视觉，内容与输入行不压刘海/Home 条 */
+  .ai-chat-head {
     padding:
       calc(env(safe-area-inset-top) + 12px)
       max(14px, env(safe-area-inset-right))
-      calc(12px + env(safe-area-inset-bottom))
+      12px
       max(14px, env(safe-area-inset-left));
+  }
+  .ai-chat-log,
+  .ai-chat-quick,
+  .ai-chat-restart,
+  .ai-chat-form,
+  .ai-chat-note {
+    margin-left: max(14px, env(safe-area-inset-left));
+    margin-right: max(14px, env(safe-area-inset-right));
   }
   /* 键盘弹出时 Home 指示条已被键盘挡住，只留 --kb-inset，省下的高度还给对话区 */
   body.kb-open .ai-chat-panel { padding-bottom: calc(12px + var(--kb-inset, 0px)); }
-  /* 顶部关闭入口：标题栏随内容常驻，关闭键 44×44 固定在右上 */
   .ai-chat-head { align-items: center; }
   .ai-chat-toggle {
     right: calc(12px + env(safe-area-inset-right));
