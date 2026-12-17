@@ -8,6 +8,8 @@
 
 from __future__ import annotations
 
+import re
+
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
@@ -22,6 +24,15 @@ from app.services.conversation_state import reset_conversation_to_ai
 from app.services.llm_client import ChatModel, get_chat_model
 
 router = APIRouter(tags=["ai-chat"])
+
+# 站内"游客稳定标识"：前端 localStorage 生成，只用于身份绑定的渠道用户维度。
+# 不做账号体系，也不参与会话归属（会话仍按 client_ip_hash 校验）。
+_VISITOR_ID = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+
+
+def visitor_id(payload: dict) -> str:
+    value = str(payload.get("visitorId") or "").strip()
+    return value if _VISITOR_ID.match(value) else ""
 
 
 def client_ip(request: Request) -> str:
@@ -50,6 +61,7 @@ def post_message(
             campaign_id=str(payload.get("campaignId") or ""),
             client_ip=client_ip(request),
             model=model,
+            channel_user_id=visitor_id(payload),
         )
     except RateLimited as exc:
         response = JSONResponse(

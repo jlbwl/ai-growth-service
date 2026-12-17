@@ -187,3 +187,44 @@ class PromoClient:
             "/internal/v1/consent/revoke",
             json_body={"phoneHash": phone_hash, "reason": reason, "requestedAt": requested_at},
         )
+
+    # ---- 对话内身份验证：短信代理发送 / 校验（growth 不持有短信密钥）----
+    def send_sms_code(
+        self, phone: str, scene: str, request_id: str, source_ip: str = ""
+    ) -> Dict[str, Any]:
+        return self._request(
+            "POST",
+            "/internal/v1/sms/send",
+            json_body={
+                "phone": phone,
+                "scene": scene,
+                "requestId": request_id,
+                "sourceIp": source_ip,
+            },
+        )
+
+    def verify_sms_code(self, phone: str, code: str, scene: str) -> Dict[str, Any]:
+        return self._request(
+            "POST",
+            "/internal/v1/sms/verify",
+            json_body={"phone": phone, "code": code, "scene": scene},
+        )
+
+    def fetch_commission_summary(
+        self,
+        promo_user_id: str,
+        limit: int = 3,
+        channel: str = "",
+        channel_user_id: str = "",
+    ) -> Dict[str, Any]:
+        """按 promo_user_id 查本人佣金/结算摘要（promo 侧写审计 + 限流）。"""
+        return self._request(
+            "GET",
+            "/internal/v1/commission/summary",
+            params={
+                "userId": promo_user_id,
+                "limit": limit,
+                "channel": channel,
+                "channelUserId": channel_user_id,
+            },
+        )

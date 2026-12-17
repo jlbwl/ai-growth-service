@@ -218,6 +218,93 @@ class LeadRevocation(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow)
 
 
+class IdentityBinding(Base):
+    """渠道用户 → promo 账号的绑定（仅在短信验证通过后写入）。
+
+    只存 promo 回传的 userId 与验证结果，不存手机号明文；手机号只短暂挂在
+    `messages.phone_e164` 上，验证成功/放弃后立刻清空（与聊天留资同一策略）。
+    同一渠道用户只保留一行：重复验证幂等更新，换号覆盖并写 `identity_binding_events`。
+    """
+
+    __tablename__ = "identity_bindings"
+    __table_args__ = (
+        UniqueConstraint(
+            "channel", "channel_user_id", name="uniq_identity_binding_channel_user"
+        ),
+        {"mysql_charset": "utf8mb4", "mysql_collate": "utf8mb4_unicode_ci"},
+    )
+
+    id: Mapped[str] = mapped_column(String(48), primary_key=True)
+    channel: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    # 企微 external_userid / 站内 visitorId（无 visitorId 时回落 conv:<会话id>）
+    channel_user_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    promo_user_id: Mapped[str] = mapped_column(String(100), nullable=False)
+    phone_tail: Mapped[str] = mapped_column(String(4), nullable=False, default="")
+    # active / unbound
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="active", index=True)
+    verified_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow)
+    unbound_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    # chat_verify：只允许对话内短信验证建立绑定
+    source: Mapped[str] = mapped_column(String(24), nullable=False, default="chat_verify")
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, nullable=False, default=utcnow, onupdate=utcnow
+    )
+
+
+class IdentityBindingEvent(Base):
+    """绑定变更审计：谁（渠道+渠道用户）、对哪个 promo 账号、何时、做了什么。
+
+    只存 userId 与手机号后四位，不存明文；`old/new` 同时记录才能还原"换号覆盖"。
+    """
+
+    __tablename__ = "identity_binding_events"
+    __table_args__ = {"mysql_charset": "utf8mb4", "mysql_collate": "utf8mb4_unicode_ci"}
+
+    id: Mapped[str] = mapped_column(String(48), primary_key=True)
+    binding_id: Mapped[str] = mapped_column(String(48), nullable=False, index=True)
+    channel: Mapped[str] = mapped_column(String(32), nullable=False)
+    channel_user_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    # bind / rebind / verify / unbind
+    action: Mapped[str] = mapped_column(String(16), nullable=False)
+    old_promo_user_id: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    new_promo_user_id: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    phone_tail: Mapped[str] = mapped_column(String(4), nullable=False, default="")
+    # 来源渠道（wecom_kf / web）
+    source: Mapped[str] = mapped_column(String(24), nullable=False, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow)
+
+
+class IdentityChallenge(Base):
+    """一次"验证手机号 → 收短信码 → 校验"的挑战（有序状态机）。
+
+    手机号明文不落这张表：只保存 `phone_message_id` 指向那条入站消息，
+    真正的号码在 `messages.phone_e164`，验证成功/超时/放弃后立即清空。
+    `expires_at` 同时约束"等待手机号"和"等待验证码"两个阶段，
+    避免用户隔天回来还能消费旧挑战。
+    """
+
+    __tablename__ = "identity_challenges"
+    __table_args__ = {"mysql_charset": "utf8mb4", "mysql_collate": "utf8mb4_unicode_ci"}
+
+    id: Mapped[str] = mapped_column(String(48), primary_key=True)
+    channel: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    channel_user_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    conversation_id: Mapped[str] = mapped_column(String(48), nullable=False, default="")
+    phone_message_id: Mapped[Optional[str]] = mapped_column(String(48), nullable=True)
+    phone_tail: Mapped[str] = mapped_column(String(4), nullable=False, default="")
+    # awaiting_phone / awaiting_code / verified / not_registered / expired / superseded
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="awaiting_phone")
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    send_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    last_sent_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, nullable=False, default=utcnow, onupdate=utcnow
+    )
+
+
 class KbEntryRecord(Base):
     """知识库草稿条目（管理端可编辑；未发布前不影响线上答疑）。
 

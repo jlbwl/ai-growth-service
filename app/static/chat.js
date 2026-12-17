@@ -9,6 +9,9 @@
   var campaignId = root.getAttribute('data-campaign') || '';
   var greeting = root.getAttribute('data-greeting') || '';
   var storageKey = 'growth_chat_conv:' + (campaignId || 'default');
+  // 游客稳定标识：只用于"验证身份后绑定 promo 账号"的渠道用户维度。
+  // 不做账号体系，也不参与会话归属校验；清掉 localStorage 就等于换了一个匿名身份。
+  var visitorKey = 'growth_chat_visitor';
 
   var toggle = document.getElementById('aiChatToggle');
   var panel = document.getElementById('aiChatPanel');
@@ -28,6 +31,28 @@
   function saveConversationId(id) {
     if (!id) return;
     try { window.localStorage.setItem(storageKey, id); } catch (e) { /* 隐私模式忽略 */ }
+  }
+
+  function newVisitorId() {
+    try {
+      if (window.crypto && window.crypto.randomUUID) {
+        return window.crypto.randomUUID().replace(/-/g, '');
+      }
+    } catch (e) { /* 老浏览器回退 */ }
+    var out = '';
+    while (out.length < 32) {
+      out += Math.random().toString(36).slice(2);
+    }
+    return out.slice(0, 32);
+  }
+
+  function readVisitorId() {
+    var existing = '';
+    try { existing = window.localStorage.getItem(visitorKey) || ''; } catch (e) { return newVisitorId(); }
+    if (existing) return existing;
+    var created = newVisitorId();
+    try { window.localStorage.setItem(visitorKey, created); } catch (e) { /* 隐私模式忽略 */ }
+    return created;
   }
 
   function scrollToBottom() {
@@ -153,6 +178,7 @@
       body: JSON.stringify({
         conversationId: readConversationId(),
         campaignId: campaignId,
+        visitorId: readVisitorId(),
         message: text
       })
     })

@@ -316,3 +316,36 @@ def check_output(answer: str, allowed: set[str]) -> OutputVerdict:
         if number not in allowed:
             return OutputVerdict(False, f"number_not_allowed:{number}")
     return OutputVerdict(True)
+
+
+# 验证通过后展示"本人已发生的数据"时，必须放行的两类词：金额单位与"佣金"本身。
+# 其余黑名单（服务承诺/收益承诺/到账时效/外部链接/手机号）一条都不放开；
+# 数字仍走白名单，只允许 promo 返回的数值，防止模板外多出任何数字。
+_SELF_DATA_ALLOWED_CATEGORIES = {"commission", "money_amount"}
+
+
+def check_self_data_output(answer: str, allowed: set[str]) -> OutputVerdict:
+    """本人佣金/结算数据的输出校验（与模型答案共用同一套黑名单与数字白名单）。
+
+    只放开 `commission`（佣金）与 `money_amount`（元）两类——它们就是用户
+    要看的本人数据；到账时效、收益承诺、外部链接等红线保持拦截。
+    """
+    text = (answer or "").strip()
+    if not text:
+        return OutputVerdict(False, "empty")
+    if len(text) > MAX_ANSWER_CHARS:
+        return OutputVerdict(False, "too_long")
+
+    for category, pattern in _OUTPUT_RULES:
+        if category in _SELF_DATA_ALLOWED_CATEGORIES:
+            continue
+        if pattern.search(text):
+            return OutputVerdict(False, f"blacklist:{category}")
+    if _PII_PHONE.search(text):
+        return OutputVerdict(False, "pii")
+
+    stripped = _LIST_MARKER.sub("", text)
+    for number in _NUMBER.findall(stripped):
+        if number not in allowed:
+            return OutputVerdict(False, f"number_not_allowed:{number}")
+    return OutputVerdict(True)

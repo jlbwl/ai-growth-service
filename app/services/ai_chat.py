@@ -30,7 +30,7 @@ from app.core.config import get_settings
 from app.core.errors import InvalidPayload, RateLimited
 from app.core.logging import get_logger, mask_phone
 from app.db.models import AiTrace, Conversation, HumanTask, Message
-from app.services import ai_guard, kb, kb_store, lead_capture
+from app.services import ai_guard, identity_verify, kb, kb_store, lead_capture
 from app.services.conversation_state import reset_conversation_to_ai
 from app.services.llm_client import (
     KF_PERSONA_ONBOARDING,
@@ -328,6 +328,14 @@ def answer_question(
         if existing is not None and existing.client_ip_hash not in ("", ip_hash(client_ip)):
             conv_id = new_id("conv")
 
+    # 身份绑定的"渠道用户标识"：站内是 visitorId，企微是 external_userid。
+    # 会话上一旦已有该标识，就以会话为准——防止同一会话中途换一个 visitorId
+    # 去读别人的绑定（会话本身已由 client_ip_hash 归属校验保护）。
+    channel_user_key = channel_user_id
+    conv_existing = db.get(Conversation, conv_id)
+    if conv_existing is not None and conv_existing.channel_user_id:
+        channel_user_key = conv_existing.channel_user_id
+
     limiter = limiter or _limiter()
     decision: Decision = limiter.hit(conv_id, client_ip)
     if not decision.allowed:
@@ -338,7 +346,6 @@ def answer_question(
     trace_id = new_id("tr")
     when = now_cn()
     kb_data = kb_store.load_published(db)
-    question_redacted = redact_user_text(text, limit=200)
 
     reply = ""
     stage = "ok"
@@ -349,8 +356,24 @@ def answer_question(
     model_name = ""
 
     # ---- 第 1 层：输入规则 ----
+    # 身份验证放在输入拦截之前：手机号/验证码是流程输入，不能被敏感信息规则误拦；
+    # "查本人佣金/结算"也要先过验证，才谈得上能不能答。
+    identity_turn = identity_verify.handle_turn(
+        db,
+        conversation_id=conv_id,
+        channel=channel,
+        channel_user_id=channel_user_key,
+        text=text,
+        when=when,
+    )
+    question_redacted = identity_turn.store_text or redact_user_text(text, limit=200)
     # 留资识别放在输入拦截之前：用户直接甩一串号码，既不该被当成注入，也不该进模型
-    lead_turn = lead_capture.handle_turn(db, conv_id, channel, text, when)
+    # 身份验证轮到手机号/验证码时不再走留资，避免同一条消息被两套流程同时消费。
+    lead_turn = (
+        lead_capture.TurnResult()
+        if identity_turn.action != "none"
+        else lead_capture.handle_turn(db, conv_id, channel, text, when)
+    )
     verdict = ai_guard.scan_input(text)
     history = recent_history(db, conv_id, channel)
     # 纯问候/致谢/确认：**不论有没有历史**都回固定软话术，不交给模型——
@@ -359,7 +382,11 @@ def answer_question(
     soft_reply = (
         ai_guard.small_talk_reply(text) if (mode == "live" and model is not None) else ""
     )
-    if lead_turn.action != "none":
+    if identity_turn.action != "none":
+        # ---- 身份验证：不检索知识库、不调模型，回复全部是固定话术/本人数据模板 ----
+        stage = identity_verify.STAGE_BY_ACTION.get(identity_turn.action, "identity_other")
+        reply = identity_turn.reply
+    elif lead_turn.action != "none":
         # ---- 聊天内双确认留资：识别号码 / 同意 / 拒绝，都不检索知识库、不调模型 ----
         stage = f"lead_{lead_turn.action}"
         reply = lead_turn.reply
@@ -465,7 +492,7 @@ def answer_question(
     latency_ms = int((time.monotonic() - started) * 1000)
 
     # ---- 转人工意图：回复不变（仍用本次知识库答案），但标记 handoff 交人工 ----
-    if not handoff:
+    if not handoff and identity_turn.action == "none":
         matched = next((word for word in HANDOFF_KEYWORDS if word in text), "")
         if matched:
             handoff = True
@@ -473,12 +500,18 @@ def answer_question(
 
     # ---- 第 4 层：落库（会话/消息/trace/人工任务）----
     conv = _touch_conversation(
-        db, conv_id, campaign_id, client_ip, handoff, when, channel, channel_user_id
+        db, conv_id, campaign_id, client_ip, handoff, when, channel, channel_user_key
     )
-    inbound = _store_message(db, conv_id, "inbound", redact_user_text(text), trace_id, when, channel)
-    if lead_turn.action == "prompt" and lead_turn.phone:
+    inbound_content = identity_turn.store_text or redact_user_text(text)
+    inbound = _store_message(db, conv_id, "inbound", inbound_content, trace_id, when, channel)
+    if identity_turn.phone:
+        # 验证用号码：只挂在这一条入站消息上，验证成功/超时后立刻清空
+        inbound.phone_e164 = identity_turn.phone
+    elif lead_turn.action == "prompt" and lead_turn.phone:
         # 原值只挂在用户这条入站消息上（正文仍是掩码），同意后即清空
         inbound.phone_e164 = lead_turn.phone
+    if identity_turn.challenge_id and identity_turn.phone:
+        identity_verify.attach_phone_message(db, identity_turn.challenge_id, inbound.id)
     _store_message(db, conv_id, "outbound", reply, trace_id, when, channel)
 
     db.add(

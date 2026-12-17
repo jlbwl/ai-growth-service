@@ -49,6 +49,12 @@ class Settings(BaseSettings):
     # 只接受本机回环直连（与 promo 的 loopbackOnly 对齐）：公网/反代请求一律 401
     growth_internal_loopback_only: bool = Field(True, alias="GROWTH_INTERNAL_LOOPBACK_ONLY")
 
+    # 知识库导出：发布成功后把最新已发布快照写成种子文件。
+    # 固定落 shared（不写 release 目录：发布目录不可变、回滚即丢），文件名固定 kb_v1.json。
+    kb_export_dir: str = Field("/www/wwwroot/ai-growth/shared/kb_export", alias="KB_EXPORT_DIR")
+    # 仓库内「可查阅窗口」；留空 = app/knowledge/kb_v1.json（由导出脚本覆盖，不接受手改）
+    kb_export_seed_path: str = Field("", alias="KB_EXPORT_SEED_PATH")
+
     wecom_mode: str = Field("none", alias="WECOM_MODE")
     wecom_corp_id: str = Field("", alias="WECOM_CORP_ID")
     wecom_token: str = Field("", alias="WECOM_TOKEN")
@@ -98,6 +104,18 @@ class Settings(BaseSettings):
     ai_rl_ip_per_day: int = Field(300, alias="AI_RL_IP_PER_DAY")
     # 全站每日问答上限：模型调用是唯一按次计费的外部依赖，需要一道总闸
     ai_daily_query_cap: int = Field(2000, alias="AI_DAILY_QUERY_CAP")
+
+    # ---- 对话内身份验证（查本人佣金/结算前必须先过短信验证）----
+    # 一次挑战（等手机号 + 等验证码）的有效期；过期必须重新发起
+    identity_challenge_ttl_seconds: int = Field(1800, alias="IDENTITY_CHALLENGE_TTL_SECONDS")
+    # 同一渠道用户 1 小时内最多发几次码（promo 侧还有同号 1/分、5/天）
+    identity_sends_per_hour: int = Field(3, alias="IDENTITY_SENDS_PER_HOUR")
+    # 两次发码最小间隔（秒），与 promo 的 1/分 对齐，避免用户连点
+    identity_resend_seconds: int = Field(60, alias="IDENTITY_RESEND_SECONDS")
+    # 同一挑战最多输错几次验证码；超过即作废，需重新发起
+    identity_code_max_attempts: int = Field(5, alias="IDENTITY_CODE_MAX_ATTEMPTS")
+    # 本人佣金摘要里带几条近期明细（promo 侧上限同值）
+    identity_query_recent_limit: int = Field(3, alias="IDENTITY_QUERY_RECENT_LIMIT")
 
     @property
     def llm_ready(self) -> bool:

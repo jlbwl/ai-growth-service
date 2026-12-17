@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import pathlib
+import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -41,6 +42,10 @@ os.environ["AI_RL_IP_PER_MIN"] = "20"
 os.environ["AI_RL_IP_PER_HOUR"] = "120"
 os.environ["AI_RL_IP_PER_DAY"] = "300"
 os.environ["AI_DAILY_QUERY_CAP"] = "2000"
+# 知识库发布后会导出种子文件：测试必须写临时目录，绝不能覆盖仓库内 kb_v1.json
+_KB_EXPORT_DIR = pathlib.Path(tempfile.mkdtemp(prefix="kb-export-"))
+os.environ["KB_EXPORT_DIR"] = str(_KB_EXPORT_DIR)
+os.environ["KB_EXPORT_SEED_PATH"] = str(_KB_EXPORT_DIR / "kb_v1.seed.json")
 
 from app.core.config import get_settings  # noqa: E402
 
@@ -69,6 +74,9 @@ def _clean_tables(_prepare_db: None) -> Generator[None, None, None]:
         AiTrace,
         Conversation,
         HumanTask,
+        IdentityBinding,
+        IdentityBindingEvent,
+        IdentityChallenge,
         InboundEvent,
         InternalNonce,
         KbEntryRecord,
@@ -88,6 +96,9 @@ def _clean_tables(_prepare_db: None) -> Generator[None, None, None]:
             HumanTask,
             AiTrace,
             Message,
+            IdentityBindingEvent,
+            IdentityBinding,
+            IdentityChallenge,
             Conversation,
             Lead,
             LeadRevocation,
@@ -112,12 +123,15 @@ def _reset_ai_state() -> Generator[None, None, None]:
     """每个用例前后都清空限流计数并重读配置：阈值用例之间不能互相污染。"""
     from app.core.config import get_settings
     from app.services.ai_chat import reset_limiter
+    from app.services.identity_verify import reset_limiter as reset_identity_limiter
 
     get_settings.cache_clear()
     reset_limiter()
+    reset_identity_limiter()
     yield
     get_settings.cache_clear()
     reset_limiter()
+    reset_identity_limiter()
 
 
 QA_DATA_DIR = pathlib.Path(__file__).resolve().parent / "data"
