@@ -2,7 +2,8 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="viewport"
+        content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
   <title>名额登记</title>
   <link rel="stylesheet" href="{{ base_path }}/static/style.css" />
 </head>
@@ -15,7 +16,7 @@
       <h1>登记一个名额</h1>
       <p class="muted">仅需手机号，用于开通账号与后续联系。</p>
 
-      {% if error %}<p class="error">{{ error }}</p>{% endif %}
+      {% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
 
       <form method="post" action="" id="leadForm">
         <input type="hidden" name="requestId" value="{{ request_id }}" />
@@ -45,16 +46,19 @@
        data-mode="{{ chat_mode }}"
        data-greeting="{{ chat_greeting }}">
     <button type="button" class="ai-chat-toggle" id="aiChatToggle" aria-expanded="false"
-            aria-controls="aiChatPanel">流程答疑</button>
-    <section class="ai-chat-panel" id="aiChatPanel" hidden aria-label="流程答疑">
+            aria-haspopup="dialog" aria-controls="aiChatPanel">流程答疑</button>
+    <section class="ai-chat-panel" id="aiChatPanel" hidden
+             role="dialog" aria-modal="false"
+             aria-labelledby="aiChatTitle" aria-describedby="aiChatNote">
       <header class="ai-chat-head">
         <div>
-          <strong>流程答疑</strong>
+          <strong id="aiChatTitle">流程答疑</strong>
           <p class="ai-chat-badge">{{ chat_badge }}</p>
         </div>
-        <button type="button" class="ai-chat-close" id="aiChatClose" aria-label="关闭答疑">×</button>
+        <button type="button" class="ai-chat-close" id="aiChatClose" aria-label="关闭流程答疑">×</button>
       </header>
-      <div class="ai-chat-log" id="aiChatLog" role="log" aria-live="polite"></div>
+      <div class="ai-chat-log" id="aiChatLog" role="log" aria-live="polite"
+           aria-label="答疑对话记录" tabindex="0"></div>
       <div class="ai-chat-quick" id="aiChatQuick">
         {% for q in quick_questions %}
         <button type="button" class="ai-chip" data-q="{{ q }}">{{ q }}</button>
@@ -62,10 +66,10 @@
       </div>
       <form class="ai-chat-form" id="aiChatForm">
         <input id="aiChatInput" type="text" maxlength="300" autocomplete="off"
-               placeholder="例如：怎么交单？" aria-label="输入问题" />
+               placeholder="例如：怎么交单？" aria-label="输入你的流程问题" />
         <button type="submit" id="aiChatSend">发送</button>
       </form>
-      <p class="ai-chat-note">收入、费用、结算时间类问题由人工回复；请勿填写身份证号、银行卡号或验证码。</p>
+      <p class="ai-chat-note" id="aiChatNote">收入、费用、结算时间类问题由人工回复；请勿填写身份证号、银行卡号或验证码。</p>
     </section>
   </div>
 

@@ -77,9 +77,23 @@
   }
 
   function closePanel() {
+    if (panel.hidden) return;
     panel.hidden = true;
     toggle.setAttribute('aria-expanded', 'false');
     toggle.classList.remove('is-open');
+    // 关闭后焦点回到触发按钮，键盘用户不会掉到文档开头
+    toggle.focus();
+  }
+
+  // 软键盘遮挡：iOS/Android 的键盘只缩 visualViewport，不改 vh，
+  // 所以把"被键盘占掉的高度"写成 CSS 变量，让面板 bottom 抬起来。
+  function syncKeyboardInset() {
+    var vv = window.visualViewport;
+    if (!vv) return;
+    var inset = Math.max(0, Math.round(window.innerHeight - (vv.offsetTop + vv.height)));
+    document.documentElement.style.setProperty('--kb-inset', inset + 'px');
+    // 键盘收起时给悬浮按钮留 76px，弹出时贴着键盘上沿
+    document.body.classList.toggle('kb-open', inset > 80);
   }
 
   function setPending(value) {
@@ -149,4 +163,19 @@
     event.preventDefault();
     send(input.value);
   });
+
+  // Esc 关闭（键盘用户），焦点仍回到悬浮按钮
+  document.addEventListener('keydown', function (event) {
+    if (event.key === 'Escape' && !panel.hidden) {
+      event.preventDefault();
+      closePanel();
+    }
+  });
+
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', syncKeyboardInset);
+    window.visualViewport.addEventListener('scroll', syncKeyboardInset);
+  }
+  window.addEventListener('orientationchange', syncKeyboardInset);
+  syncKeyboardInset();
 })();
