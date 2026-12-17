@@ -19,6 +19,7 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
@@ -135,9 +136,37 @@ class Lead(Base):
     registered_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     first_approved_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
 
+    # 跟进闭环：状态由 promo 管理端经内部接口维护，growth 是唯一事实源。
+    # 0 待跟进 / 1 跟进中 / 2 已转化 / 3 已流失；撤回后的线索不允许再跟进。
+    follow_status: Mapped[int] = mapped_column(Integer, nullable=False, default=0, index=True)
+    last_follow_time: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+
     expire_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow, onupdate=utcnow)
+
+
+class LeadFollowLog(Base):
+    """一次人工跟进记录（谁、用什么方式、说了什么、下次何时再联系）。
+
+    跟进内容是个人信息，只在管理端抽屉里按需展示；`content` 为明文，
+    不复制进日志、不下发给其它端。撤回后的线索不得再新增跟进。
+    """
+
+    __tablename__ = "lead_follow_logs"
+    __table_args__ = (
+        Index("idx_lead_follow_log_lead_time", "lead_id", "created_at"),
+        {"mysql_charset": "utf8mb4", "mysql_collate": "utf8mb4_unicode_ci"},
+    )
+
+    id: Mapped[str] = mapped_column(String(48), primary_key=True)
+    lead_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    # 电话 / 微信 / 其他（与 promo 管理端的下拉口径一致）
+    follow_type: Mapped[str] = mapped_column(String(16), nullable=False, default="其他")
+    content: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    next_follow_time: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    created_by: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow)
 
 
 class OutboxEvent(Base):
