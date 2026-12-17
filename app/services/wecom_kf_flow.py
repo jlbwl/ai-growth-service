@@ -21,10 +21,12 @@ from __future__ import annotations
 
 import hashlib
 import threading
+import time
 import xml.etree.ElementTree as ET
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.core.clock import now_cn
@@ -66,6 +68,8 @@ SERVICE_STATE_UNKNOWN = -1  # 查询失败：不因此拦消息，靠 95018 兜�
 
 # send_msg 在 state=2/3 时返回的 errcode（官方错误码表未收录，实测返回）
 ERRCODE_SESSION_STATUS_INVALID = 95018
+# trans 目标状态不被当前状态允许（实测 3→2 返回该码）
+ERRCODE_TRANS_NOT_ALLOWED = 95016
 
 # _safe_send 的三种结果
 SEND_OK = "ok"
@@ -479,3 +483,112 @@ def _safe_trans_to_human(client: WeComKfClient, row: WeComKfInbound) -> None:
         client.trans_service_state(row.external_userid, row.open_kfid, state, servicer)
     except WeComKfError as exc:
         logger.warning("[kf] 转人工状态变更失败 msgid=%s err=%s", row.msgid, str(exc)[:80])
+
+
+# ---------------------------------------------------------------- 人工超时交还 AI
+def reclaim_idle_handoffs(
+    db: Session, client: WeComKfClient, limit: int = 20, now: Optional[datetime] = None
+) -> Dict[str, int]:
+    """人工接管后长时间无互动 → 结束企微会话，把会话交还 AI。
+
+    为什么是"结束会话"而不是直接改回智能助手接待：官方 94669 的状态表里，
+    3（由人工接待）只允许「转接给其他接待人员」或「结束会话」，没有 3→1 / 3→0；
+    而 4（已结束）不允许 API 变更，客户下一条消息会把会话带回 0（未处理），
+    AI 随即可以正常回复——这是文档允许的唯一合法路径。
+
+    互动口径：客户消息（origin=3）与接待人员消息（origin=5）都算，
+    任一方的最后一条晚于阈值就不回转，避免把还在对话的人工抢下线。
+    只改状态，不给客户发任何消息。
+    """
+    stats = {"reclaimed": 0, "skipped": 0, "failed": 0}
+    threshold = int(get_settings().wecom_kf_ai_reclaim_seconds or 0)
+    if threshold <= 0:
+        return stats
+    now = now or now_cn()
+    cutoff = now - timedelta(seconds=threshold)
+
+    convs: List[Conversation] = (
+        db.query(Conversation)
+        .filter(Conversation.channel == CHANNEL, Conversation.status == "handoff")
+        .order_by(Conversation.last_message_at)
+        .limit(limit)
+        .all()
+    )
+    for conv in convs:
+        last_seen = (
+            db.query(func.max(WeComKfInbound.created_at))
+            .filter(WeComKfInbound.conversation_id == conv.id)
+            .scalar()
+        )
+        idle_at = last_seen or conv.last_message_at or conv.handoff_at
+        # 严格"超过"阈值才回转：刚好等于阈值（常见于定时扫描的整点对齐）不算
+        if idle_at is None or idle_at >= cutoff:
+            stats["skipped"] += 1
+            continue
+
+        open_kfid = (conv.campaign_id or "").removeprefix("kf:")
+        external_userid = conv.channel_user_id or ""
+        if not open_kfid or not external_userid:
+            stats["skipped"] += 1
+            continue
+
+        try:
+            client.trans_service_state(
+                external_userid, open_kfid, SERVICE_STATE_ENDED
+            )
+        except WeComKfError as exc:
+            # 95016 = 当前状态不允许转换：会话已经被结束过（如人工手动结束、上次回转已生效），
+            # 视为"已是结束态"，继续把本地会话交还 AI，避免本地永久卡在 handoff。
+            if exc.errcode != ERRCODE_TRANS_NOT_ALLOWED:
+                logger.warning("[kf] 人工超时回转失败 conv=%s err=%s", conv.id, str(exc)[:80])
+                stats["failed"] += 1
+                continue
+            logger.info("[kf] 人工超时回转 conv=%s 已是结束态(95016)，仅同步本地", conv.id)
+
+        conv.status = "open"
+        conv.handoff_at = None
+        db.commit()
+        stats["reclaimed"] += 1
+        logger.info(
+            "[kf] 人工超时回转 conv=%s idle=%ds threshold=%ds trans=4",
+            conv.id,
+            int((now - idle_at).total_seconds()),
+            threshold,
+        )
+    return stats
+
+
+def start_reclaim_worker(interval_seconds: int = 60) -> Optional[threading.Thread]:
+    """后台线程：每 interval 秒扫一次人工接管超时的会话（单实例部署够用）。"""
+    settings = get_settings()
+    if not settings.wecom_kf_ready or settings.wecom_kf_ai_reclaim_seconds <= 0:
+        return None
+
+    from app.db.session import get_session_factory
+
+    def _loop() -> None:
+        client = WeComKfClient(
+            settings.wecom_corp_id,
+            settings.wecom_kf_secret,
+            base_url=settings.wecom_kf_api_base,
+        )
+        while True:
+            time.sleep(max(5, interval_seconds))
+            db = get_session_factory()()
+            try:
+                stats = reclaim_idle_handoffs(db, client)
+                if any(stats.values()):
+                    logger.info("[kf] 超时回转扫描 %s", stats)
+            except Exception as exc:  # noqa: BLE001 - 后台循环不能因单次异常退出
+                logger.warning("[kf] 超时回转扫描异常：%s", type(exc).__name__)
+            finally:
+                db.close()
+
+    thread = threading.Thread(target=_loop, name="kf-reclaim", daemon=True)
+    thread.start()
+    logger.info(
+        "[kf] 超时回转线程已启动 interval=%ds threshold=%ds",
+        interval_seconds,
+        settings.wecom_kf_ai_reclaim_seconds,
+    )
+    return thread

@@ -39,6 +39,11 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
             ensure_kb_seeded(db)
     except Exception as exc:  # noqa: BLE001 - 启动期不因种子失败阻断主链路
         logger.warning("[kb] 启动种子检查失败：%s", type(exc).__name__)
+
+    # 人工接管超时 → 交还 AI（企微只允许 3→4 结束会话，见 reclaim_idle_handoffs）
+    from app.services import wecom_kf_flow
+
+    wecom_kf_flow.start_reclaim_worker()
     yield
 
 

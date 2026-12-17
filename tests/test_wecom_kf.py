@@ -99,6 +99,7 @@ def kf_settings(monkeypatch):
     monkeypatch.setenv("WECOM_KF_SECRET", "kf-secret-for-test")
     monkeypatch.setenv("WECOM_KF_OPEN_KFID", OPEN_KFID)
     monkeypatch.setenv("WECOM_KF_HANDOFF_SERVICER", "")
+    monkeypatch.setenv("WECOM_KF_AI_RECLAIM_SECONDS", "600")
     get_settings.cache_clear()
     yield
     get_settings.cache_clear()
@@ -554,6 +555,116 @@ def test_sync_msg_failure_returns_500_for_wecom_retry(client, kf_settings, kf_st
         assert resp.status_code == 500
     finally:
         app.dependency_overrides.pop(get_kf_client, None)
+
+
+# ---------------------------------------------------------------- 人工超时交还 AI
+def _seed_handoff(idles: list[tuple[int, int]]):
+    """建一条 handoff 会话 + 若干条入站记录（idle_seconds, origin），返回 (session, conv_id, now)。"""
+    from datetime import timedelta
+
+    from app.core.clock import now_cn
+
+    session = get_session_factory()()
+    now = now_cn()
+    conv_id = wecom_kf_flow.conversation_id(OPEN_KFID, EXTERNAL)
+    session.add(
+        Conversation(
+            id=conv_id,
+            channel="wecom_kf",
+            channel_user_id=EXTERNAL,
+            campaign_id=f"kf:{OPEN_KFID}",
+            status="handoff",
+            client_ip_hash="h",
+            handoff_at=now - timedelta(seconds=max(i for i, _ in idles)),
+            last_message_at=now - timedelta(seconds=max(i for i, _ in idles)),
+            created_at=now - timedelta(seconds=max(i for i, _ in idles)),
+        )
+    )
+    for idx, (idle, origin) in enumerate(idles):
+        session.add(
+            wecom_models.WeComKfInbound(
+                msgid=f"idle-{idx}-{idle}-{origin}",
+                open_kfid=OPEN_KFID,
+                external_userid=EXTERNAL,
+                msgtype="text",
+                origin=origin,
+                content="x",
+                status="skipped",
+                conversation_id=conv_id,
+                created_at=now - timedelta(seconds=idle),
+            )
+        )
+    session.commit()
+    return session, conv_id, now
+
+
+def test_reclaim_over_threshold_ends_session_and_returns_to_ai(
+    client, kf_settings, kf_stub
+) -> None:
+    session, conv_id, now = _seed_handoff([(601, 3)])
+    try:
+        stats = wecom_kf_flow.reclaim_idle_handoffs(session, kf_stub, now=now)
+        assert stats == {"reclaimed": 1, "skipped": 0, "failed": 0}
+        # 3→1 不合法，唯一合法路径是 trans(4) 结束会话
+        assert kf_stub.trans == [(EXTERNAL, OPEN_KFID, 4, "")]
+        assert kf_stub.sent == []  # 不给客户发任何消息
+        session.expire_all()
+        conv = session.get(Conversation, conv_id)
+        assert conv is not None and conv.status == "open" and conv.handoff_at is None
+    finally:
+        session.close()
+
+
+def test_reclaim_threshold_boundary_is_not_reclaimed(client, kf_settings, kf_stub) -> None:
+    session, conv_id, now = _seed_handoff([(600, 3)])
+    try:
+        stats = wecom_kf_flow.reclaim_idle_handoffs(session, kf_stub, now=now)
+        assert stats["reclaimed"] == 0 and stats["skipped"] == 1
+        assert kf_stub.trans == []
+        session.expire_all()
+        assert session.get(Conversation, conv_id).status == "handoff"
+    finally:
+        session.close()
+
+
+def test_reclaim_skipped_when_servicer_just_replied(client, kf_settings, kf_stub) -> None:
+    # 客户 1 小时前发过，但接待人员 5 秒前刚回复（origin=5）→ 不能抢回
+    session, conv_id, now = _seed_handoff([(3600, 3), (5, 5)])
+    try:
+        stats = wecom_kf_flow.reclaim_idle_handoffs(session, kf_stub, now=now)
+        assert stats["reclaimed"] == 0 and stats["skipped"] == 1
+        assert kf_stub.trans == []
+        session.expire_all()
+        assert session.get(Conversation, conv_id).status == "handoff"
+    finally:
+        session.close()
+
+
+def test_reclaim_skipped_when_customer_just_messaged(client, kf_settings, kf_stub) -> None:
+    session, conv_id, now = _seed_handoff([(3600, 5), (30, 3)])
+    try:
+        stats = wecom_kf_flow.reclaim_idle_handoffs(session, kf_stub, now=now)
+        assert stats["reclaimed"] == 0 and stats["skipped"] == 1
+        assert kf_stub.trans == []
+    finally:
+        session.close()
+
+
+def test_reclaim_disabled_when_threshold_is_zero(
+    client, kf_settings, kf_stub, monkeypatch
+) -> None:
+    from app.core.config import get_settings
+
+    monkeypatch.setenv("WECOM_KF_AI_RECLAIM_SECONDS", "0")
+    get_settings.cache_clear()
+    session, _conv_id, now = _seed_handoff([(99999, 3)])
+    try:
+        stats = wecom_kf_flow.reclaim_idle_handoffs(session, kf_stub, now=now)
+        assert stats == {"reclaimed": 0, "skipped": 0, "failed": 0}
+        assert kf_stub.trans == []
+    finally:
+        session.close()
+        get_settings.cache_clear()
 
 
 # ---------------------------------------------------------------- 主动发送
