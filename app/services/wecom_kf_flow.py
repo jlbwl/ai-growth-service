@@ -12,6 +12,9 @@
   否则企微工作台里这条会话不会出现在人工待接列表——转人工就等于沉底；
 - 会话一旦转人工（`conversations.status=handoff`），后续客户消息只记账不再由 AI 插话，
   等人工处理，避免"AI 和客服同时回"。
+- 每条客户消息处理前先查企微 `service_state`：1（人工接待中）只记账、3（待接入池）
+  只记账并落 `human_tasks`，两种状态都不发消息——这两种状态下 `send_msg` 会被
+  企微以 95018 拒绝，盲目发送只会产生一堆"发送失败"。
 """
 
 from __future__ import annotations
@@ -31,7 +34,14 @@ from app.core.logging import get_logger
 from app.core.wecom_crypto import WeComCrypto, WeComCryptoError
 from app.db.models import Conversation, HumanTask, Message
 from app.db.wecom_models import WeComKfCursor, WeComKfInbound
-from app.services.ai_chat import GREETING_DEMO, GREETING_LIVE, answer_question, ip_hash, new_id
+from app.services.ai_chat import (
+    GREETING_DEMO,
+    GREETING_LIVE,
+    answer_question,
+    ip_hash,
+    new_id,
+    redact_user_text,
+)
 from app.services.llm_client import ChatModel, get_chat_model
 from app.services.wecom_kf_client import WeComKfClient, WeComKfError
 
@@ -45,6 +55,21 @@ ORIGIN_CUSTOMER = 3
 
 NON_TEXT_REPLY = "目前只支持文字提问，这条内容我已转给人工客服处理。"
 RATE_LIMIT_REPLY = "提问有点频繁，请稍后再发一次。"
+
+# 企微会话接待状态（service_state/get 返回值）
+SERVICE_STATE_UNTREATED = 0  # 未处理：允许 send_msg
+SERVICE_STATE_HUMAN = 1  # 人工接待中：AI 不能插话
+SERVICE_STATE_ASSISTANT = 2  # 智能助手接待中：允许 send_msg
+SERVICE_STATE_QUEUED = 3  # 待接入池：send_msg 会被拒（95018），必须走人工
+SERVICE_STATE_UNKNOWN = -1  # 查询失败：不因此拦消息，靠 95018 兜底
+
+# send_msg 在 state=1/3 时返回的 errcode（不在官方错误码表内，实测返回）
+ERRCODE_SESSION_STATUS_INVALID = 95018
+
+# _safe_send 的三种结果
+SEND_OK = "ok"
+SEND_SESSION_INVALID = "session_invalid"
+SEND_FAILED = "failed"
 
 _process_lock = threading.Lock()
 
@@ -258,13 +283,24 @@ def _handle_row(
         # 接待人员/系统回执：只留队列记录，不回复也不入会话内容
         return _mark(db, row, "skipped", "not_customer")
 
+    state = _current_service_state(client, row)
+
     if row.msgtype == "event":
-        return _handle_event(db, client, row, conv, when)
+        return _handle_event(db, client, row, conv, when, state)
 
     if conv.status == "handoff":
         _store_message(db, conv_id, "inbound", row.content, f"{CHANNEL}:{row.msgid}", when)
         db.commit()
         return _mark(db, row, "skipped", "handoff")
+
+    if state in (SERVICE_STATE_HUMAN, SERVICE_STATE_QUEUED):
+        # 状态守卫：客户已经在人工手里（1）或在待接入池排队（3），这时发任何消息
+        # 都会被企微拒绝（95018）。只记账，并且把待办落到人工队列，AI 不插话。
+        _record_inbound(db, conv, row, when)
+        if state == SERVICE_STATE_QUEUED:
+            _write_human_task(db, conv, row, "service_state_queued")
+        _mark_handoff(db, conv, when)
+        return _mark(db, row, "skipped", f"service_state={state}")
 
     if row.msgtype != "text":
         _store_message(db, conv_id, "inbound", f"[{row.msgtype}]", f"{CHANNEL}:{row.msgid}", when)
@@ -272,19 +308,31 @@ def _handle_row(
         _safe_send(client, row, NON_TEXT_REPLY)
         _safe_trans_to_human(client, row)
         return _mark(db, row, "done")
-    return _handle_text(db, client, row, conv, model)
+    return _handle_text(db, client, row, conv, model, state)
 
 
 def _handle_event(
-    db: Session, client: WeComKfClient, row: WeComKfInbound, conv: Conversation, when: datetime
+    db: Session,
+    client: WeComKfClient,
+    row: WeComKfInbound,
+    conv: Conversation,
+    when: datetime,
+    state: int,
 ) -> str:
     if row.content != "enter_session":
         return _mark(db, row, "skipped", f"event:{row.content}")
     if conv.status == "handoff":
         # 人工接管中：不插话，也不把状态改回来
         return _mark(db, row, "skipped", "handoff")
+    if state in (SERVICE_STATE_HUMAN, SERVICE_STATE_QUEUED):
+        # 客户一进来就已经在人工手里/排队：不打招呼，避免和客服抢话
+        return _mark(db, row, "skipped", f"service_state={state}")
     greeting = GREETING_LIVE if get_settings().ai_mode == "live" else GREETING_DEMO
-    _safe_send(client, row, greeting)
+    outcome = _safe_send(client, row, greeting)
+    if outcome == SEND_SESSION_INVALID:
+        return _mark(db, row, "skipped", "session_status_invalid")
+    if outcome == SEND_FAILED:
+        return _mark(db, row, "failed", "send_failed")
     return _mark(db, row, "done")
 
 
@@ -294,6 +342,7 @@ def _handle_text(
     row: WeComKfInbound,
     conv: Conversation,
     model: Optional[ChatModel],
+    state: int,
 ) -> str:
     model = model or get_chat_model()
     try:
@@ -314,7 +363,19 @@ def _handle_text(
         _safe_send(client, row, exc.message)
         return _mark(db, row, "done", "invalid_payload")
 
-    if not _safe_send(client, row, result.reply):
+    outcome = _safe_send(client, row, result.reply)
+    if outcome == SEND_SESSION_INVALID and state == SERVICE_STATE_UNTREATED:
+        # state=0 时偶发"状态机还没就绪"：转智能助手接待后补发一次。
+        # 95018 表示上一条确实没投递出去，补发不会让客户收到两条。
+        if _trans_to_assistant(client, row):
+            outcome = _safe_send(client, row, result.reply)
+
+    if outcome == SEND_SESSION_INVALID:
+        # 会话已被人工接管/排队：不发、不重试，本条按 skipped 记（不是失败）
+        if result.handoff:
+            _handoff(db, conv, row, reason=result.blocked_reason or result.guard_stage, write_task=False)
+        return _mark(db, row, "skipped", "session_status_invalid")
+    if outcome == SEND_FAILED:
         # 回复没发出去：会话与 trace 已落库，本条标记失败等人工核对，避免重复计费式重发
         return _mark(db, row, "failed", "send_failed")
 
@@ -325,40 +386,91 @@ def _handle_text(
     return _mark(db, row, "done")
 
 
-def _handoff(db: Session, conv: Conversation, row: WeComKfInbound, reason: str) -> None:
+def _current_service_state(client: WeComKfClient, row: WeComKfInbound) -> int:
+    """查企微会话接待状态；查询失败返回 UNKNOWN，不让一次接口抖动挡住所有回复。"""
+    try:
+        return client.get_service_state(row.external_userid, row.open_kfid)
+    except WeComKfError as exc:
+        logger.warning("[kf] 查询会话状态失败 msgid=%s err=%s", row.msgid, str(exc)[:80])
+        return SERVICE_STATE_UNKNOWN
+
+
+def _record_inbound(db: Session, conv: Conversation, row: WeComKfInbound, when: datetime) -> None:
+    content = row.content if row.msgtype in ("text", "event") else f"[{row.msgtype}]"
+    _store_message(db, conv.id, "inbound", content, f"{CHANNEL}:{row.msgid}", when)
+    db.commit()
+
+
+def _mark_handoff(db: Session, conv: Conversation, when: datetime) -> None:
+    conv.status = "handoff"
+    if conv.handoff_at is None:
+        conv.handoff_at = when
+    db.commit()
+
+
+def _write_human_task(
+    db: Session, conv: Conversation, row: WeComKfInbound, reason: str
+) -> None:
+    now = now_cn()
+    question = (
+        redact_user_text(row.content, limit=200)
+        if row.msgtype == "text"
+        else f"[{row.msgtype}]"
+    )
+    db.add(
+        HumanTask(
+            id=new_id("task"),
+            conversation_id=conv.id,
+            trace_id="",
+            reason=reason[:64],
+            question_redacted=question,
+            status="pending",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    db.commit()
+
+
+def _trans_to_assistant(client: WeComKfClient, row: WeComKfInbound) -> bool:
+    try:
+        client.trans_service_state(
+            row.external_userid, row.open_kfid, SERVICE_STATE_ASSISTANT
+        )
+        return True
+    except WeComKfError as exc:
+        logger.warning("[kf] 转智能助手接待失败 msgid=%s err=%s", row.msgid, str(exc)[:80])
+        return False
+
+
+def _handoff(
+    db: Session,
+    conv: Conversation,
+    row: WeComKfInbound,
+    reason: str,
+    write_task: Optional[bool] = None,
+) -> None:
     """非文本/媒体消息进人工队列：answer_question 没跑，这里补一条任务。
 
     文本消息的 `human_tasks` 已由 answer_question 落库，不重复写；
     两种路径都只在这里记一条告警日志，便于按 conv 追溯。
     """
-    if row.msgtype != "text":
-        now = now_cn()
-        db.add(
-            HumanTask(
-                id=new_id("task"),
-                conversation_id=conv.id,
-                trace_id="",
-                reason=reason[:64],
-                question_redacted=f"[{row.msgtype}]",
-                status="pending",
-                created_at=now,
-                updated_at=now,
-            )
-        )
-        conv.status = "handoff"
-        if conv.handoff_at is None:
-            conv.handoff_at = now
-        db.commit()
+    if write_task is None:
+        write_task = row.msgtype != "text"
+    if write_task:
+        _write_human_task(db, conv, row, reason)
+    _mark_handoff(db, conv, now_cn())
     logger.warning("[kf] 转人工 conv=%s reason=%s msgtype=%s", conv.id, reason[:64], row.msgtype)
 
 
-def _safe_send(client: WeComKfClient, row: WeComKfInbound, text: str) -> bool:
+def _safe_send(client: WeComKfClient, row: WeComKfInbound, text: str) -> str:
     try:
         client.send_text(row.external_userid, row.open_kfid, text)
-        return True
+        return SEND_OK
     except WeComKfError as exc:
         logger.warning("[kf] 回复发送失败 msgid=%s err=%s", row.msgid, str(exc)[:80])
-        return False
+        # 95018 = 会话状态不允许接收消息（已被人工接管/排队），不是传输故障
+        return SEND_SESSION_INVALID if exc.errcode == ERRCODE_SESSION_STATUS_INVALID else SEND_FAILED
 
 
 def _safe_trans_to_human(client: WeComKfClient, row: WeComKfInbound) -> None:

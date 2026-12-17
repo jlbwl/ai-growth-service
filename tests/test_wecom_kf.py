@@ -30,14 +30,19 @@ INNER_TEXT_ANSWER = "请先在用户端用手机号登录完成注册，首次�
 
 
 class StubKfClient:
-    """可编程的企微接口桩：只覆盖被调用的四个方法。"""
+    """可编程的企微接口桩：只覆盖被调用的五个方法。"""
 
     def __init__(self) -> None:
         self.batches: list[dict] = []
         self.sync_calls: list[tuple] = []
         self.sent: list[tuple] = []
         self.trans: list[tuple] = []
+        self.state_calls: list[tuple] = []
+        self.state = 0
+        self.state_error = ""
         self.fail_send = False
+        self.fail_send_errcode = 95001
+        self.send_attempts = 0
 
     def sync_msg(self, cursor: str, token: str, open_kfid: str = "", limit: int = 1000) -> dict:
         self.sync_calls.append((cursor, token, open_kfid, limit))
@@ -46,12 +51,23 @@ class StubKfClient:
         return {"msg_list": [], "has_more": False, "next_cursor": cursor}
 
     def send_text(self, external_userid: str, open_kfid: str, content: str) -> str:
+        self.send_attempts += 1
         if self.fail_send:
             from app.services.wecom_kf_client import WeComKfError
 
-            raise WeComKfError("send_msg errcode=95001")
+            raise WeComKfError(
+                f"send_msg errcode={self.fail_send_errcode}", self.fail_send_errcode
+            )
         self.sent.append((external_userid, open_kfid, content))
         return f"out_{len(self.sent)}"
+
+    def get_service_state(self, external_userid: str, open_kfid: str) -> int:
+        from app.services.wecom_kf_client import WeComKfError
+
+        self.state_calls.append((external_userid, open_kfid))
+        if self.state_error:
+            raise WeComKfError(self.state_error)
+        return self.state
 
     def trans_service_state(
         self, external_userid: str, open_kfid: str, service_state: int, servicer_userid: str = ""
@@ -279,6 +295,116 @@ def test_non_text_message_goes_to_human_without_ai(client, kf_settings, kf_stub)
 
     assert kf_stub.sent == [(EXTERNAL, OPEN_KFID, wecom_kf_flow.NON_TEXT_REPLY)]
     assert kf_stub.trans == [(EXTERNAL, OPEN_KFID, 3, "")]
+
+
+# ---------------------------------------------------------------- 会话状态守卫
+def test_service_state_human_records_but_never_replies(client, kf_settings, kf_stub) -> None:
+    kf_stub.state = 1
+    resp = _post_event(client, kf_stub, [_text_item("kf-msg-10", "怎么交单")])
+    assert resp.status_code == 200
+
+    session = get_session_factory()()
+    try:
+        row = session.get(wecom_models.WeComKfInbound, "kf-msg-10")
+        assert row is not None and row.status == "skipped"
+        assert row.error == "service_state=1"
+        conv = session.get(Conversation, wecom_kf_flow.conversation_id(OPEN_KFID, EXTERNAL))
+        assert conv is not None and conv.status == "handoff"
+        assert [m.direction for m in session.query(Message).all()] == ["inbound"]
+        # 人工接待中不重复落人工任务
+        assert session.query(HumanTask).count() == 0
+    finally:
+        session.close()
+
+    assert kf_stub.sent == []
+    assert kf_stub.trans == []
+    assert kf_stub.state_calls == [(EXTERNAL, OPEN_KFID)]
+
+
+def test_service_state_queued_writes_human_task_without_sending(
+    client, kf_settings, kf_stub
+) -> None:
+    kf_stub.state = 3
+    resp = _post_event(client, kf_stub, [_text_item("kf-msg-11", "人工客服在吗")])
+    assert resp.status_code == 200
+
+    session = get_session_factory()()
+    try:
+        row = session.get(wecom_models.WeComKfInbound, "kf-msg-11")
+        assert row is not None and row.status == "skipped"
+        assert row.error == "service_state=3"
+        tasks = session.query(HumanTask).all()
+        assert len(tasks) == 1 and tasks[0].reason == "service_state_queued"
+        assert tasks[0].status == "pending"
+        conv = session.get(Conversation, wecom_kf_flow.conversation_id(OPEN_KFID, EXTERNAL))
+        assert conv is not None and conv.status == "handoff"
+    finally:
+        session.close()
+
+    assert kf_stub.sent == []
+    # 已经在待接入池里，不需要再 trans 一次
+    assert kf_stub.trans == []
+
+
+def test_service_state_untreated_replies_normally(
+    client, kf_settings, kf_stub, monkeypatch, live_llm
+) -> None:
+    model = StubModel(answer=INNER_TEXT_ANSWER)
+    monkeypatch.setattr(wecom_kf_flow, "get_chat_model", lambda: model)
+
+    resp = _post_event(client, kf_stub, [_text_item("kf-msg-12", "怎么交单")])
+    assert resp.status_code == 200
+    assert kf_stub.state_calls == [(EXTERNAL, OPEN_KFID)]
+    assert kf_stub.sent == [(EXTERNAL, OPEN_KFID, INNER_TEXT_ANSWER)]
+
+
+def test_send_95018_in_untreated_state_retries_once_after_trans(
+    client, kf_settings, kf_stub, monkeypatch, live_llm
+) -> None:
+    model = StubModel(answer=INNER_TEXT_ANSWER)
+    monkeypatch.setattr(wecom_kf_flow, "get_chat_model", lambda: model)
+    kf_stub.state = 0
+    kf_stub.fail_send = True
+    kf_stub.fail_send_errcode = 95018
+
+    _post_event(client, kf_stub, [_text_item("kf-msg-13", "怎么交单")])
+
+    session = get_session_factory()()
+    try:
+        row = session.get(wecom_models.WeComKfInbound, "kf-msg-13")
+        assert row is not None and row.status == "skipped"
+        assert row.error == "session_status_invalid"
+    finally:
+        session.close()
+
+    # state=0 时补一次"转智能助手接待"再重发；95018 保证上一条没投递，不会重复
+    assert kf_stub.trans == [(EXTERNAL, OPEN_KFID, 2, "")]
+    assert kf_stub.send_attempts == 2
+    assert kf_stub.sent == []
+
+
+def test_send_95018_with_unknown_state_is_skipped_without_retry(
+    client, kf_settings, kf_stub, monkeypatch, live_llm
+) -> None:
+    model = StubModel(answer=INNER_TEXT_ANSWER)
+    monkeypatch.setattr(wecom_kf_flow, "get_chat_model", lambda: model)
+    kf_stub.state_error = "service_state/get errcode=95016"
+    kf_stub.fail_send = True
+    kf_stub.fail_send_errcode = 95018
+
+    _post_event(client, kf_stub, [_text_item("kf-msg-14", "怎么交单")])
+
+    session = get_session_factory()()
+    try:
+        row = session.get(wecom_models.WeComKfInbound, "kf-msg-14")
+        assert row is not None and row.status == "skipped"
+        assert row.error == "session_status_invalid"
+    finally:
+        session.close()
+
+    # 状态未知时不去猜"转智能助手"，只发一次并记账
+    assert kf_stub.trans == []
+    assert kf_stub.send_attempts == 1
 
 
 def test_sync_msg_failure_returns_500_for_wecom_retry(client, kf_settings, kf_stub) -> None:

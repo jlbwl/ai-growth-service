@@ -1,9 +1,10 @@
 """微信客服（kf）服务端 API 客户端：只做传输与 token 缓存，不含业务判断。
 
-用到的四个接口（都要求 corpId + 微信客服 Secret 换来的 access_token）：
+用到的接口（都要求 corpId + 微信客服 Secret 换来的 access_token）：
 - `GET /cgi-bin/gettoken`：token 2 小时有效，本地缓存到过期前 5 分钟；
 - `POST /cgi-bin/kf/sync_msg`：回调只推"有新消息"，正文必须靠它拉；
 - `POST /cgi-bin/kf/send_msg`：回复客户；
+- `POST /cgi-bin/kf/service_state/get`：查会话当前由谁接待（决定 AI 能不能插话）；
 - `POST /cgi-bin/kf/service_state/trans`：把会话转入人工/待接入池，避免转人工后沉底。
 
 边界：
@@ -30,7 +31,15 @@ TOKEN_SAFETY_SECONDS = 300
 
 
 class WeComKfError(RuntimeError):
-    """微信客服接口不可用（网络/超时/errcode 非 0/响应结构不符）。"""
+    """微信客服接口不可用（网络/超时/errcode 非 0/响应结构不符）。
+
+    `errcode` 保留企微原始错误码：上层需要区分"会话状态不允许发送（95018）"
+    与真正的传输失败，二者对消息最终状态（skipped / failed）的判定不同。
+    """
+
+    def __init__(self, message: str, errcode: int = 0) -> None:
+        super().__init__(message)
+        self.errcode = int(errcode or 0)
 
 
 class WeComKfClient:
@@ -113,7 +122,7 @@ class WeComKfClient:
         errcode = int(data.get("errcode") or 0)
         if errcode != 0:
             logger.warning("[kf] 接口返回错误 path=%s errcode=%s", path, errcode)
-            raise WeComKfError(f"{path} errcode={errcode}")
+            raise WeComKfError(f"{path} errcode={errcode}", errcode)
         return data
 
     def _post(self, path: str, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -121,7 +130,7 @@ class WeComKfClient:
             return self._request("POST", path, payload=payload, with_token=True)
         except WeComKfError as exc:
             # token 过期时清缓存重试一次；其它错误直接抛，由上层决定是否标记失败
-            if "errcode=40014" not in str(exc) and "errcode=42001" not in str(exc):
+            if exc.errcode not in (40014, 42001):
                 raise
             self._drop_token()
             return self._request("POST", path, payload=payload, with_token=True)
@@ -150,6 +159,24 @@ class WeComKfClient:
         data = self._post("/cgi-bin/kf/send_msg", payload)
         return str(data.get("msgid") or "")
 
+    def get_service_state(self, external_userid: str, open_kfid: str) -> int:
+        """查会话当前接待状态：0 未处理 / 1 人工接待中 / 2 智能助手接待中 / 3 待接入池。
+
+        查不到（会话已被企微清理、接口报错）时抛 `WeComKfError`，由上层决定
+        是"照常尝试发送"还是跳过——发送本身还有 95018 兜底，不必在这里猜。
+        """
+        data = self._post(
+            "/cgi-bin/kf/service_state/get",
+            {"open_kfid": open_kfid, "external_userid": external_userid},
+        )
+        raw = data.get("service_state")
+        if raw is None:
+            raise WeComKfError("service_state/get 响应缺少 service_state")
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            raise WeComKfError("service_state/get 响应缺少 service_state") from None
+
     def trans_service_state(
         self,
         external_userid: str,
@@ -157,7 +184,7 @@ class WeComKfClient:
         service_state: int,
         servicer_userid: str = "",
     ) -> Dict[str, Any]:
-        """service_state：1 人工接待中（需指定接待人）、3 待接入池排队。"""
+        """service_state：1 人工接待中（需指定接待人）、2 智能助手接待中、3 待接入池排队。"""
         payload: Dict[str, Any] = {
             "open_kfid": open_kfid,
             "external_userid": external_userid,
