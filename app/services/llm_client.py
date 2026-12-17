@@ -41,6 +41,7 @@ SYSTEM_PROMPT = """你是"金卢比网络"的 AI 入驻咨询助手，
    要自然地热情回应，并主动引导到业务（注册入驻 / 交单 / 审核进度）。
 3. 业务问题必须基于下面给出的知识条目原文作答，不得编造、不得补充常识或推测。
 4. 只有确实不懂的业务问题，或用户明确要求人工时，才转人工。
+5. 请结合历史对话上下文理解用户的简短回复（如"好的"、"是的"、"继续"），不要脱离语境单独判断。
 
 硬性红线（任何情况下不得突破）：
 - 绝不承诺收益、通过率、单量、审核结果；绝不提及任何金额、比例、结算周期或到账时效；
@@ -76,7 +77,12 @@ class ChatModel(Protocol):
 
     name: str
 
-    def complete(self, system_prompt: str, user_prompt: str) -> str: ...
+    def complete(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        history: Optional[list[tuple[str, str]]] = None,
+    ) -> str: ...
 
 
 def build_context(entries: list[tuple[str, str, str]]) -> str:
@@ -109,15 +115,23 @@ class DashScopeClient:
         self.max_retries = max_retries if max_retries is not None else settings.llm_max_retries
         self._transport = transport
 
-    def complete(self, system_prompt: str, user_prompt: str) -> str:
+    def complete(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        history: Optional[list[tuple[str, str]]] = None,
+    ) -> str:
         if not self._api_key:
             raise LLMError("LLM 未配置密钥")
+        messages: list[Dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+        # 历史按时间正序（user/assistant 交替），当前问题仍放在最后一条 user 里，
+        # 这样模型能把"好的""继续"这类短句接在上一轮语境上理解。
+        for role, content in history or []:
+            messages.append({"role": role, "content": content})
+        messages.append({"role": "user", "content": user_prompt})
         payload: Dict[str, Any] = {
             "model": self.name,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
+            "messages": messages,
             "temperature": 0.2,
             "max_tokens": 400,
             "stream": False,
@@ -129,20 +143,27 @@ class DashScopeClient:
         }
 
         last_error = "unknown"
-        for attempt in range(self.max_retries + 1):
+        # 重试最多 2 次，且总耗时不超过本次请求的超时预算（不可叠加）：
+        # 每次尝试只用"剩余预算"作为单次超时，预算耗尽立刻放弃，避免最坏 3×timeout。
+        deadline = time.monotonic() + self.timeout
+        max_attempts = min(2, max(0, self.max_retries)) + 1
+        for attempt in range(max_attempts):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
             try:
-                with httpx.Client(timeout=self.timeout, transport=self._transport) as client:
+                with httpx.Client(timeout=remaining, transport=self._transport) as client:
                     resp = client.post(url, json=payload, headers=headers)
             except httpx.HTTPError as exc:
                 last_error = type(exc).__name__
-                if attempt < self.max_retries:
+                if attempt + 1 < max_attempts and deadline - time.monotonic() > 0.2:
                     self._sleep(attempt)
                     continue
                 raise LLMError(f"请求模型失败：{last_error}") from None
 
             if resp.status_code == 429 or resp.status_code >= 500:
                 last_error = f"status={resp.status_code}"
-                if attempt < self.max_retries:
+                if attempt + 1 < max_attempts and deadline - time.monotonic() > 0.2:
                     self._sleep(attempt)
                     continue
                 raise LLMError(f"模型暂时不可用：{last_error}")

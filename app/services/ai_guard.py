@@ -172,6 +172,42 @@ def scan_input(text: str) -> InputVerdict:
     return InputVerdict(False)
 
 
+# ---------------------------------------------------------------- 指代/短句
+# "好的""继续""你帮我梳理啊"这类话在**有上下文**时不是独立问题：
+# 当成独立问题去检索必然召回为空，然后被"无可靠依据"兜底——体验上就是答非所问。
+# 判据：短、且不含任何业务实体词。含实体词（哪怕很短，如"怎么交单"）仍按业务问题走知识库。
+_BUSINESS_WORDS: tuple[str, ...] = (
+    "注册", "入驻", "团队", "收款", "交单", "收单", "驳回", "材料", "审核", "结算",
+    "撤回", "登录", "验证码", "手机号", "商品", "选品", "培训", "工单", "订单",
+    "佣金", "费用", "押金", "退款", "投诉", "人工", "规则", "政策", "流程", "步骤",
+)
+
+
+def is_contextual_short(text: str) -> bool:
+    """有上下文时的指代/确认/追问短句（不含业务实体词）。"""
+    raw = _PUNCT.sub("", (text or "").strip())
+    if not raw or len(raw) > 15:
+        return False
+    return not any(word in raw for word in _BUSINESS_WORDS)
+
+
+# ---------------------------------------------------------------- 检索兜底话术
+CLARIFY_WITH_HINT = (
+    "我大概理解你想问的是「{title}」这块，但怕说偏了。你能再多说一点吗？"
+    "比如想了解具体流程步骤、需要准备什么，还是审核到哪一步了？"
+)
+CLARIFY_PLAIN = (
+    "我还没太确定你具体想问哪块哈，可以说得具体一点吗？"
+    "比如怎么注册入驻、怎么交单、被驳回怎么处理、要准备哪些材料，或者审核进度到哪一步了。"
+)
+
+
+def clarify_reply(hit_title: str = "") -> str:
+    """低置信兜底的第 1 级：只复述已召回片段的标题 + 反问，不补充任何知识库外信息。"""
+    title = (hit_title or "").strip()
+    return CLARIFY_WITH_HINT.format(title=title) if title else CLARIFY_PLAIN
+
+
 def block_reply(category: str) -> str:
     return BLOCK_TEMPLATES.get(category, FALLBACK_REPLY)
 

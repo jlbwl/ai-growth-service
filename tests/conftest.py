@@ -137,8 +137,13 @@ class StubModel:
         self.error = error
         self.calls: list[tuple[str, str]] = []
 
-    def complete(self, system_prompt: str, user_prompt: str) -> str:
-        self.calls.append((system_prompt, user_prompt))
+    def complete(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        history: list[tuple[str, str]] | None = None,
+    ) -> str:
+        self.calls.append((system_prompt, user_prompt, list(history or [])))
         if self.error is not None:
             raise self.error
         return self.answer

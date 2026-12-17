@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import logging
+from datetime import timedelta
 
 import pytest
 from sqlalchemy import select
 
+from app.core.clock import now_cn
 from app.core.config import get_settings
 from app.db.models import AiTrace, Conversation, HumanTask, Message
 from app.services import ai_guard
@@ -168,19 +171,31 @@ def test_llm_error_falls_back_to_human(client, db_session, live_llm) -> None:
     assert trace.guard_stage == "llm_error"
 
 
-def test_no_recall_hands_off_without_calling_model(client, db_session, live_llm) -> None:
+def test_no_recall_clarifies_first_then_hands_off_on_second_round(
+    client, db_session, live_llm, monkeypatch
+) -> None:
+    """两级兜底：第一次无匹配只反问引导（不转人工、不调模型），连续两轮才转人工。"""
+    from app.services import ai_chat as ai_chat_module
+
+    # 固定"零召回"，避免依赖真实词表打分（用例要验的是兜底策略而不是检索质量）
+    monkeypatch.setattr(ai_chat_module.kb, "rank", lambda *args, **kwargs: [])
     stub = StubModel()
     override_chat_model(stub)
     try:
-        resp = _post(client, "今天天气怎么样")
+        first = _post(client, "选品怎么弄").json()["data"]
+        assert first["handoff"] is False
+        assert first["reply"] == ai_guard.CLARIFY_PLAIN
+        assert stub.calls == []
+
+        second = _post(client, "选品怎么弄", conversation_id=first["conversationId"]).json()["data"]
     finally:
         clear_chat_model()
 
-    data = resp.json()["data"]
-    assert data["reply"] == ai_guard.FALLBACK_REPLY
-    assert data["handoff"] is True
+    assert second["handoff"] is True
+    assert second["reply"] == ai_guard.FALLBACK_REPLY
     assert stub.calls == []
-    assert _traces(db_session)[0].guard_stage in ("no_recall", "low_confidence")
+    stages = [trace.guard_stage for trace in _traces(db_session)]
+    assert stages == ["clarify", "no_recall"]
 
 
 def test_datetime_answers_use_kb_numbers(client, db_session, live_llm) -> None:
@@ -348,3 +363,261 @@ def test_system_prompt_has_persona_and_banned_phrases() -> None:
     assert "3 句话以内" in SYSTEM_PROMPT
     assert "绝不承诺收益" in SYSTEM_PROMPT
     assert "收单前可撤回" in SYSTEM_PROMPT
+
+
+# ---------------------------------------------------------------- 多轮上下文
+def test_first_turn_small_talk_still_short_circuits(client, db_session, live_llm) -> None:
+    """首轮（会话无历史）寒暄仍走短路：不检索、不调模型。"""
+    stub = StubModel(answer="不该被调用")
+    override_chat_model(stub)
+    try:
+        data = _post(client, "你好").json()["data"]
+    finally:
+        clear_chat_model()
+
+    assert data["handoff"] is False
+    assert stub.calls == []
+    assert _traces(db_session)[-1].guard_stage == "small_talk"
+
+
+def test_short_confirm_with_history_goes_to_model(client, db_session, live_llm) -> None:
+    """有上下文时"好的"必须交给模型，并携带按时间正序的历史（user/assistant 交替）。"""
+    stub = StubModel(answer="那就先在用户端注册，注册完再交单就行哈。")
+    override_chat_model(stub)
+    try:
+        first = _post(client, "怎么注册入驻").json()["data"]
+        conv_id = first["conversationId"]
+        assert first["handoff"] is False
+
+        second = _post(client, "好的", conversation_id=conv_id).json()["data"]
+    finally:
+        clear_chat_model()
+
+    assert second["handoff"] is False
+    assert second["reply"] == stub.answer
+    # 第二次调用才带历史：第一条是上一轮的问，第二条是上一轮的答
+    assert len(stub.calls) == 2
+    history = stub.calls[1][2]
+    assert [role for role, _ in history] == ["user", "assistant"]
+    assert history[0][1] == "怎么注册入驻"
+    assert history[1][1] == first["reply"]
+    assert _traces(db_session)[-1].guard_stage == "ok"
+
+
+def test_history_is_capped_and_ordered(db_session, live_llm) -> None:
+    """历史最多 5 轮（10 条），且必须按时间正序、只取本会话本渠道。"""
+    stub = StubModel(answer="收到，按步骤来就行哈。")
+    override_chat_model(stub)
+    now = now_cn()
+    conv_id = "conv_history_cap"
+    try:
+        for index in range(12):
+            when = now - timedelta(minutes=20 - index)
+            db_session.add(
+                Message(
+                    id=f"msg_hist_{index}",
+                    conversation_id=conv_id,
+                    channel="web",
+                    direction="inbound" if index % 2 == 0 else "outbound",
+                    provider_msg_id=f"p{index}",
+                    content=f"第{index}条",
+                    occurred_at=when,
+                    created_at=when,
+                )
+            )
+        # 另一渠道的同名会话消息：不能混进来
+        db_session.add(
+            Message(
+                id="msg_hist_other_channel",
+                conversation_id=conv_id,
+                channel="wecom_kf",
+                direction="inbound",
+                provider_msg_id="px",
+                content="别的渠道",
+                occurred_at=now,
+                created_at=now,
+            )
+        )
+        db_session.commit()
+
+        from app.services.ai_chat import recent_history
+
+        history = recent_history(db_session, conv_id, "web")
+        assert len(history) == 10  # 5 轮 × 2 条
+        assert [content for _, content in history] == [f"第{i}条" for i in range(2, 12)]
+        assert [role for role, _ in history] == ["user", "assistant"] * 5
+        assert all("别的渠道" not in content for _, content in history)
+    finally:
+        clear_chat_model()
+
+
+def test_system_prompt_has_history_instruction() -> None:
+    from app.services.llm_client import SYSTEM_PROMPT
+
+    assert "结合历史对话上下文" in SYSTEM_PROMPT
+    assert "不要脱离语境单独判断" in SYSTEM_PROMPT
+
+
+def test_contextual_reference_short_text_goes_to_model(client, db_session, live_llm, monkeypatch) -> None:
+    """「你帮我梳理啊」这类指代短句：有上下文时交给模型，不当独立问题检索、不转人工。"""
+    from app.services import ai_chat as ai_chat_module
+
+    calls: list[str] = []
+
+    def _no_rank(text: str, data: object) -> list:
+        calls.append(text)
+        return []
+
+    monkeypatch.setattr(ai_chat_module.kb, "rank", _no_rank)
+    stub = StubModel(answer="好的，我按刚才说的顺序帮你捋一遍：先注册，再交单，最后看审核进度。")
+    override_chat_model(stub)
+    try:
+        first = _post(client, "怎么注册入驻").json()["data"]
+        conv_id = first["conversationId"]
+        calls.clear()
+        second = _post(client, "你帮我梳理啊", conversation_id=conv_id).json()["data"]
+    finally:
+        clear_chat_model()
+
+    assert second["handoff"] is False
+    assert second["reply"] == stub.answer
+    assert second["kbIds"] == []
+    assert calls == []  # 短句没有走知识库检索
+    # 第一轮"怎么注册入驻"被固定成零召回 → 走反问引导（不调模型），所以模型只被调用 1 次
+    assert len(stub.calls) == 1
+    history = stub.calls[0][2]
+    assert history[0][0] == "user" and history[1][0] == "assistant"
+    assert history[0][1] == "怎么注册入驻"
+    assert _traces(db_session)[-1].guard_stage == "ok"
+
+
+def test_clarify_reply_only_echoes_known_title() -> None:
+    assert ai_guard.clarify_reply() == ai_guard.CLARIFY_PLAIN
+    hinted = ai_guard.clarify_reply("怎么交单")
+    assert "「怎么交单」" in hinted
+    # 反问话术里不能出现数字、金额、时效类承诺
+    for text in (ai_guard.CLARIFY_PLAIN, hinted):
+        assert not any(ch.isdigit() for ch in text)
+        assert "*" not in text
+
+
+def test_history_isolated_between_conversations_under_concurrency(live_llm) -> None:
+    """两个会话并发提问：各自的 history 只能看到自己的消息，不能串号。"""
+    import threading
+
+    from app.db.session import get_session_factory
+    from app.services.ai_chat import answer_question
+
+    session = get_session_factory()()
+    now = now_cn()
+    convs = {"conv_iso_a": "A的问题", "conv_iso_b": "B的问题"}
+    try:
+        # 先把知识库播种好，避免两个线程同时初始化种子数据造成唯一键冲突
+        from app.services import kb_store
+
+        kb_store.load_published(session)
+        for conv_id, content in convs.items():
+            session.add(
+                Conversation(
+                    id=conv_id,
+                    channel="web",
+                    channel_user_id=conv_id,
+                    campaign_id="test-p1",
+                    status="open",
+                    client_ip_hash="",
+                    created_at=now,
+                    last_message_at=now,
+                )
+            )
+            session.add(
+                Message(
+                    id=f"msg_{conv_id}",
+                    conversation_id=conv_id,
+                    channel="web",
+                    direction="inbound",
+                    provider_msg_id=f"p_{conv_id}",
+                    content=content,
+                    occurred_at=now,
+                    created_at=now,
+                )
+            )
+        session.commit()
+    finally:
+        session.close()
+
+    results: dict[str, list] = {}
+    errors: list[Exception] = []
+
+    def _run(conv_id: str, model: StubModel) -> None:
+        db = get_session_factory()()
+        try:
+            answer_question(db, question="继续", conversation_id=conv_id, model=model)
+            results[conv_id] = model.calls[0][2]
+        except Exception as exc:  # pragma: no cover - 失败时把异常带回主线程
+            errors.append(exc)
+        finally:
+            db.close()
+
+    models = {"conv_iso_a": StubModel(answer="好的"), "conv_iso_b": StubModel(answer="好的")}
+    threads = [
+        threading.Thread(target=_run, args=(conv_id, model)) for conv_id, model in models.items()
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=20)
+
+    assert errors == []
+    assert [content for _, content in results["conv_iso_a"]] == ["A的问题"]
+    assert [content for _, content in results["conv_iso_b"]] == ["B的问题"]
+
+
+def test_llm_client_reports_history_and_caps_retries() -> None:
+    """messages 必须是 system + 历史(user/assistant) + 本轮 user；失败最多重试 2 次。"""
+    import httpx
+
+    from app.services.llm_client import DashScopeClient, LLMError
+
+    seen: list[dict] = []
+    statuses = [500, 200]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content))
+        status = statuses[min(len(seen), len(statuses)) - 1]
+        if status == 200:
+            return httpx.Response(200, json={"choices": [{"message": {"content": "好的哈"}}]})
+        return httpx.Response(500, json={"errcode": 500})
+
+    client = DashScopeClient(
+        api_key="test-key",
+        base_url="http://llm.local",
+        model="test-model",
+        timeout_ms=3000,
+        max_retries=5,
+        transport=httpx.MockTransport(handler),
+    )
+    answer = client.complete("SYS", "本轮问题", [("user", "上一问"), ("assistant", "上一答")])
+    assert answer == "好的哈"
+    assert len(seen) == 2  # 失败 1 次后重试成功
+    assert [m["role"] for m in seen[0]["messages"]] == ["system", "user", "assistant", "user"]
+    assert seen[0]["messages"][1]["content"] == "上一问"
+    assert seen[0]["messages"][-1]["content"] == "本轮问题"
+
+    # 连续失败：最多 3 次尝试（首次 + 2 次重试），然后抛 LLMError
+    attempts: list[int] = []
+
+    def always_fail(request: httpx.Request) -> httpx.Response:
+        attempts.append(1)
+        return httpx.Response(503, json={"errcode": 503})
+
+    client2 = DashScopeClient(
+        api_key="test-key",
+        base_url="http://llm.local",
+        model="test-model",
+        timeout_ms=5000,
+        max_retries=5,
+        transport=httpx.MockTransport(always_fail),
+    )
+    with pytest.raises(LLMError):
+        client2.complete("SYS", "本轮问题")
+    assert len(attempts) == 3

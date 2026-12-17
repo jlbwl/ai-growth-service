@@ -20,7 +20,7 @@ import re
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import List, Optional
+from typing import Any, List, Optional
 
 from sqlalchemy.orm import Session
 
@@ -42,6 +42,9 @@ logger = get_logger(__name__)
 
 CHANNEL = "web"
 MAX_QUESTION_CHARS = 300
+# 带上最近 5 轮（10 条）历史：太少接不住"好的""继续"，太多会白烧 token。
+MAX_HISTORY_TURNS = 5
+MAX_HISTORY_CHARS = 500
 
 # 首屏快捷问题：与知识库域一一对应，让用户第一眼就知道"能问什么"
 QUICK_QUESTIONS = (
@@ -181,6 +184,61 @@ def _store_message(
     return message
 
 
+def recent_history(
+    db: Session, conv_id: str, channel: str, turns: int = MAX_HISTORY_TURNS
+) -> List[tuple[str, str]]:
+    """取同一会话最近 N 轮对话，按时间正序返回 [(role, content)]。
+
+    只认本会话 + 本渠道：站内（web）与微信客服（wecom_kf）各取各的，
+    同一个客户在两个渠道的上下文不能互相串。当前这条问题还没落库，不会被带进来。
+    """
+    rows = (
+        db.query(Message)
+        .filter(Message.conversation_id == conv_id, Message.channel == channel)
+        .order_by(
+            Message.occurred_at.desc(),
+            # 同一时刻存的问与答：倒序取时让 outbound 排在前面，反转后才是 user→assistant
+            Message.direction.desc(),
+            Message.created_at.desc(),
+        )
+        .limit(max(0, turns) * 2)
+        .all()
+    )
+    history: List[tuple[str, str]] = []
+    for row in reversed(rows):
+        content = (row.content or "").strip()
+        if not content:
+            continue
+        role = "user" if row.direction == "inbound" else "assistant"
+        history.append((role, content[:MAX_HISTORY_CHARS]))
+    return history
+
+
+NO_MATCH_STAGES = ("no_recall", "low_confidence", "clarify")
+
+
+def recent_no_match_count(db: Session, conv_id: str) -> int:
+    """该会话最近连续几轮"没有有效匹配"。
+
+    两级兜底靠它：第 1 次无匹配只反问引导；连续两次才转人工，
+    避免用户一句话没说全就直接甩给人工。
+    """
+    rows = (
+        db.query(AiTrace.guard_stage)
+        .filter(AiTrace.conversation_id == conv_id)
+        .order_by(AiTrace.created_at.desc(), AiTrace.trace_id.desc())
+        .limit(3)
+        .all()
+    )
+    count = 0
+    for (stage,) in rows:
+        if stage in NO_MATCH_STAGES:
+            count += 1
+        else:
+            break
+    return count
+
+
 def answer_question(
     db: Session,
     *,
@@ -230,9 +288,14 @@ def answer_question(
 
     # ---- 第 1 层：输入规则 ----
     verdict = ai_guard.scan_input(text)
-    # 寒暄短路：只在真实模型可用时启用（演示模式没有"助手"可扮演，仍回演示话术）
+    history = recent_history(db, conv_id, channel)
+    # 寒暄短路：只在"首轮"（该会话还没有历史）时启用。
+    # 有上下文时"好的""是的"往往是在回应上一轮的追问，必须交给模型结合历史判断，
+    # 否则会答非所问。演示模式没有"助手"可扮演，仍回演示话术。
     soft_reply = (
-        ai_guard.small_talk_reply(text) if (mode == "live" and model is not None) else ""
+        ai_guard.small_talk_reply(text)
+        if (mode == "live" and model is not None and not history)
+        else ""
     )
     if verdict.blocked:
         stage = "input_blocked"
@@ -251,11 +314,17 @@ def answer_question(
             reply = ai_guard.FALLBACK_REPLY
             handoff = True
     else:
-        # 先检索：即便演示模式也要落"本可命中哪些条目"，方便后续灰度时评估召回
-        ranked = kb.rank(text, kb_data)
-        top_score = ranked[0].score if ranked else 0.0
-        hits = kb.select_hits(ranked)
-        kb_ids = kb.entry_ids(hits)
+        # 有上下文的指代/确认短句不当作独立问题：不检索知识库，直接交给模型结合历史。
+        continuation = bool(history) and ai_guard.is_contextual_short(text)
+        if continuation:
+            ranked: List[Any] = []
+            hits: List[Any] = []
+        else:
+            # 先检索：即便演示模式也要落"本可命中哪些条目"，方便后续灰度时评估召回
+            ranked = kb.rank(text, kb_data)
+            top_score = ranked[0].score if ranked else 0.0
+            hits = kb.select_hits(ranked)
+            kb_ids = kb.entry_ids(hits)
 
         if mode != "live" or model is None:
             # ---- 演示模式：不调模型、不拼知识库正文 ----
@@ -263,21 +332,39 @@ def answer_question(
             reason = "llm_disabled"
             reply = ai_guard.DEMO_REPLY
             handoff = True
-        elif not hits:
-            # ---- 第 2 层：召回为空/低置信直接兜底 ----
-            stage = "no_recall" if not ranked else "low_confidence"
-            reason = stage
-            reply = ai_guard.FALLBACK_REPLY
-            handoff = True
+        elif not continuation and not hits:
+            # ---- 第 2 层：两级兜底 ----
+            # 第 1 次无匹配：复述已召回片段标题（没有就只说引导）+ 反问补信息，不转人工；
+            # 同一会话连续两轮仍无有效匹配：才走兜底话术 + 转人工。
+            if recent_no_match_count(db, conv_id) == 0:
+                stage = "clarify"
+                reason = "ask_for_detail"
+                # 只在"确实有比较可信的片段"时才复述它的标题，否则反而会把用户带偏
+                hint = ranked[0].entry.title if ranked and ranked[0].score >= 0.5 else ""
+                reply = ai_guard.clarify_reply(hint)
+                handoff = False
+            else:
+                stage = "no_recall" if not ranked else "low_confidence"
+                reason = stage
+                reply = ai_guard.FALLBACK_REPLY
+                handoff = True
         else:
             entries = [(hit.entry.id, hit.entry.title, hit.entry.body) for hit in hits]
             allowed = ai_guard.allowed_numbers(
                 [f"{hit.entry.title}{hit.entry.body}" for hit in hits]
             )
+            user_prompt = build_user_prompt(text, entries)
+            if not entries:
+                # 没有知识条目兜着，就必须收紧：只允许结合历史做口语化回应，
+                # 不许讲具体流程、不许出现数字（数字白名单为空，输出校验会整段拦截）。
+                user_prompt = (
+                    "（本轮没有检索到知识条目：用户可能只是在回应上一轮对话。"
+                    "请结合历史简短回应，不要讲具体流程细节，不要出现任何数字。）\n\n" + user_prompt
+                )
             # 只有真正发起模型调用才记录模型名：拦截/兜底的行 model 为空，便于统计"实际调用量"
             model_name = getattr(model, "name", "") or settings.llm_model
             try:
-                raw_answer = model.complete(SYSTEM_PROMPT, build_user_prompt(text, entries))
+                raw_answer = model.complete(SYSTEM_PROMPT, user_prompt, history)
             except LLMError as exc:
                 stage = "llm_error"
                 reason = str(exc)[:64]
