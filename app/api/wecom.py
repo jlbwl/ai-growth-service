@@ -116,7 +116,16 @@ async def receive_callback(
         return PlainTextResponse("invalid signature", status_code=401)
 
     if event.get("Event") != wecom_kf_flow.CALLBACK_EVENT:
-        # 其它事件（如客服账号变更）本轮不处理，但仍要回 success 停止重推
+        # 其它事件（如客服账号授权变更 kf_account_auth_change）本轮不处理，但仍要回
+        # success 停止重推。这里必须留痕：否则"回调收到了但没拉消息"在日志里完全空白，
+        # 无法判断是企微没推还是有事件被忽略。只记事件名/长度/字段名，不记任何值。
+        logger.info(
+            "[wecom] 忽略非消息事件 event=%s bytes=%d agent_id=%s fields=%s",
+            event.get("Event") or "<empty>",
+            len(body),
+            "y" if event.get("AgentID") else "n",
+            ",".join(sorted(event.keys())),
+        )
         return PlainTextResponse("success")
 
     open_kfid = event.get("OpenKfId") or ""

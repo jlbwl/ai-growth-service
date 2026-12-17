@@ -223,6 +223,50 @@ def test_callback_rejects_bad_signature(client, kf_settings, kf_stub) -> None:
     assert kf_stub.sync_calls == []
 
 
+def test_non_message_event_is_logged_without_values(client, kf_settings, kf_stub, caplog) -> None:
+    """非消息事件必须留痕：否则"回调收到了但没拉消息"在日志里是空白。"""
+    inner = (
+        f"<xml><ToUserName><![CDATA[{CORP_ID}]]></ToUserName>"
+        "<CreateTime>1700000000</CreateTime>"
+        "<MsgType><![CDATA[event]]></MsgType>"
+        "<Event><![CDATA[kf_account_auth_change]]></Event>"
+        f"<AuthAddOpenKfId><![CDATA[{OPEN_KFID}]]></AuthAddOpenKfId></xml>"
+    )
+    params, body = _envelope(inner)
+    with caplog.at_level("INFO", logger="app.api.wecom"):
+        resp = client.post("/wecom/callback/kf", params=params, content=body)
+
+    assert resp.status_code == 200
+    assert resp.text == "success"
+    assert kf_stub.sync_calls == []
+    ignored = [r.getMessage() for r in caplog.records if "忽略非消息事件" in r.getMessage()]
+    assert len(ignored) == 1
+    assert "event=kf_account_auth_change" in ignored[0]
+    assert "agent_id=n" in ignored[0]
+    # 只记字段名，不记字段值：客服账号 id / Token / 客户内容都不该进日志
+    assert "AuthAddOpenKfId" in ignored[0]
+    assert OPEN_KFID not in ignored[0]
+
+
+def test_non_message_event_reports_agent_id_presence(client, kf_settings, kf_stub, caplog) -> None:
+    inner = (
+        f"<xml><ToUserName><![CDATA[{CORP_ID}]]></ToUserName>"
+        "<AgentID>1000011</AgentID>"
+        "<MsgType><![CDATA[event]]></MsgType>"
+        "<Event><![CDATA[change_contact]]></Event></xml>"
+    )
+    params, body = _envelope(inner)
+    with caplog.at_level("INFO", logger="app.api.wecom"):
+        resp = client.post("/wecom/callback/kf", params=params, content=body)
+
+    assert resp.status_code == 200
+    ignored = [r.getMessage() for r in caplog.records if "忽略非消息事件" in r.getMessage()]
+    assert len(ignored) == 1
+    assert "event=change_contact" in ignored[0]
+    assert "agent_id=y" in ignored[0]
+    assert "1000011" not in ignored[0]
+
+
 # ---------------------------------------------------------------- 入站 → AI
 def test_callback_stores_messages_and_replies_with_ai(
     client, kf_settings, kf_stub, monkeypatch, live_llm
