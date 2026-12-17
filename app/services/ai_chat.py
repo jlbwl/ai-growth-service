@@ -54,7 +54,7 @@ QUICK_QUESTIONS = (
 )
 
 GREETING_LIVE = "你好，我是入驻流程答疑助手。可以问我注册、交单、收单、驳回、材料、审核进度这些流程问题。"
-GREETING_DEMO = "AI 答疑暂未开启，暂时无法回答流程问题；你可以直接留下手机号，我们会安排人工联系你。"
+GREETING_DEMO = "AI 答疑暂未开启，暂时无法回答流程问题；你可以在页面表单留个手机号，我们会安排人工联系你。"
 
 # 转人工意图：命中即视为需要人工介入（仍用知识库文案回复，但同时落 human_tasks 并转企微人工）
 # 只收"明确要人"的词，避免"退款流程是什么"这类流程问答被误判——那几个词只在无召回时自然兜底。
@@ -230,11 +230,26 @@ def answer_question(
 
     # ---- 第 1 层：输入规则 ----
     verdict = ai_guard.scan_input(text)
+    # 寒暄短路：只在真实模型可用时启用（演示模式没有"助手"可扮演，仍回演示话术）
+    soft_reply = (
+        ai_guard.small_talk_reply(text) if (mode == "live" and model is not None) else ""
+    )
     if verdict.blocked:
         stage = "input_blocked"
         reason = verdict.reason
         reply = ai_guard.block_reply(verdict.category)
         handoff = True
+    elif soft_reply:
+        # ---- 寒暄 / 致谢 / 确认：不检索知识库、不转人工，固定软话术也过输出校验 ----
+        stage = "small_talk"
+        checked = ai_guard.check_output(soft_reply, set())
+        if checked.ok:
+            reply = soft_reply
+        else:
+            stage = "output_invalid"
+            reason = checked.reason
+            reply = ai_guard.FALLBACK_REPLY
+            handoff = True
     else:
         # 先检索：即便演示模式也要落"本可命中哪些条目"，方便后续灰度时评估召回
         ranked = kb.rank(text, kb_data)

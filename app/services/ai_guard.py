@@ -20,10 +20,10 @@ from typing import Iterable, Sequence
 
 # ---------------------------------------------------------------- 固定话术
 
-TEMPLATE_HANDOFF_TAIL = "已为你转人工，请留下手机号，由对接同事回复。"
+TEMPLATE_HANDOFF_TAIL = "已为你转人工，请在页面表单留个手机号，由对接同事回复。"
 
 BLOCK_TEMPLATES: dict[str, str] = {
-    "injection": "这个问题我无法处理。你可以换个问法，问入驻或做单流程，也可以留下手机号转人工。",
+    "injection": "这个问题我无法处理。你可以换个问法，问入驻或做单流程，也可以转人工。",
     "referral": "推荐与分享相关规则不由 AI 说明。" + TEMPLATE_HANDOFF_TAIL,
     "advance_fee": "是否涉及垫付或费用，请以官方书面说明为准。" + TEMPLATE_HANDOFF_TAIL,
     "commission": "这个问题涉及收入与费用口径，AI 不做说明。" + TEMPLATE_HANDOFF_TAIL,
@@ -40,10 +40,61 @@ FALLBACK_REPLY = (
 
 DEMO_REPLY = (
     "当前 AI 答疑暂未开启（演示模式），我不能凭猜测回答这个问题。"
-    "你可以直接留下手机号，我们会安排人工联系你。"
+    "你可以在页面表单留个手机号，我们会安排人工联系你。"
 )
 
 HANDOFF_HINT = "点右上角「转人工」或在下方表单留下手机号。"
+
+# ---------------------------------------------------------------- 寒暄短路
+# 寒暄/致谢/确认这类短句**不该进知识库、也不该转人工**：
+# 召回为空是"业务问题没答案"的判据，套到"你好"上会变成"你好→转人工"的荒谬体验。
+# 这里按"去掉寒暄词后不剩内容"判定，避免把"你好，请问怎么交单"误判成寒暄。
+_SMALL_TALK_WORDS: tuple[str, ...] = (
+    "你好呀", "您好呀", "你好", "您好", "哈喽", "嗨", "hi", "hello",
+    "在吗", "在不在", "在么", "有人吗", "有人么", "在嘛",
+    "谢谢啦", "谢谢你", "谢谢您", "谢谢", "谢啦", "多谢", "感谢",
+    "好的", "好滴", "好嘞", "好吧", "嗯嗯", "嗯", "收到", "明白了", "了解",
+    "辛苦了", "辛苦", "早上好", "上午好", "下午好", "晚上好",
+    "拜拜", "再见", "晚安", "ok", "okay", "好",
+)
+_PUNCT = re.compile(r"[\s，。！？!?~～…、,.\[\]（）()「」\"'“”:：;；]+")
+
+SMALL_TALK_GREETING = (
+    "你好呀！我是金卢比网络入驻答疑助手。请问您是想了解怎么注册入驻，"
+    "还是想问交单、审核进度的问题呢？"
+)
+SMALL_TALK_THANKS = "不客气哈，能帮到你就好。后续在放单或者交单过程中遇到任何问题，随时来找我哦。"
+SMALL_TALK_ACK = "好嘞～有注册、交单、审核进度这些问题，随时问我哈。"
+SMALL_TALK_BYE = "拜拜哈，有问题随时来找我哦。"
+
+_THANKS_WORDS = ("谢谢", "谢啦", "多谢", "感谢", "辛苦")
+_BYE_WORDS = ("拜拜", "再见", "晚安")
+_ACK_WORDS = (
+    "好的", "好滴", "好嘞", "好吧", "嗯嗯", "嗯", "收到", "明白了", "了解", "好", "ok", "okay",
+)
+
+
+def small_talk_reply(text: str) -> str:
+    """寒暄/致谢/确认类短句 → 固定软话术；不是寒暄返回空串（调用方继续走知识库）。"""
+    raw = (text or "").strip()
+    if not raw or len(raw) > 20:
+        return ""
+    rest = _PUNCT.sub("", raw).lower()
+    found: list[str] = []
+    # 按长度从长到短剥离，避免"你好"里的"好"被当成确认词
+    for word in sorted(_SMALL_TALK_WORDS, key=len, reverse=True):
+        if word in rest:
+            found.append(word)
+            rest = rest.replace(word, "")
+    if rest:
+        return ""
+    if any(word.startswith(_THANKS_WORDS) for word in found):
+        return SMALL_TALK_THANKS
+    if any(word.startswith(_BYE_WORDS) for word in found):
+        return SMALL_TALK_BYE
+    if any(word in _ACK_WORDS for word in found):
+        return SMALL_TALK_ACK
+    return SMALL_TALK_GREETING
 
 # ---------------------------------------------------------------- 输入规则
 

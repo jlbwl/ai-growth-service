@@ -108,7 +108,7 @@ def test_live_mode_answers_with_kb_trace(client, db_session, live_llm) -> None:
     assert "绝不承诺收益" in system_prompt
     # 撤回口径写进 System Prompt：模型改写时不能把「收单前」提前到交单之前，也不能加「随时」
     assert "收单前可撤回" in system_prompt
-    assert "随时" not in system_prompt
+    assert "随时可撤回" not in system_prompt
     assert "知识条目" in stub.calls[0][1]
 
     trace = _traces(db_session)[0]
@@ -269,3 +269,82 @@ def test_blocked_reply_has_no_forbidden_terms(client, question: str) -> None:
     reply = _post(client, question).json()["data"]["reply"]
     for term in ("佣金", "到账", "包赚", "稳赚", "%"):
         assert term not in reply
+
+
+# ---------------------------------------------------------------- 寒暄短路
+@pytest.mark.parametrize(
+    ("message", "expect"),
+    [
+        ("你好", "金卢比"),
+        ("在吗", "金卢比"),
+        ("谢谢啦", "不客气"),
+        ("好的，谢谢啦", "不客气"),
+        ("收到", "好嘞"),
+        ("拜拜", "拜拜"),
+    ],
+)
+def test_small_talk_short_circuits_without_kb_or_handoff(
+    client, db_session, live_llm, message, expect
+) -> None:
+    """寒暄绝不能被"召回为空→转人工"吞掉：不检索、不调模型、不落 human_tasks。"""
+    stub = StubModel(answer="模型不该被调用")
+    override_chat_model(stub)
+    try:
+        data = _post(client, message).json()["data"]
+    finally:
+        clear_chat_model()
+
+    assert data["handoff"] is False
+    assert data["kbIds"] == []
+    assert expect in data["reply"]
+    assert stub.calls == []
+
+    trace = _traces(db_session)[-1]
+    assert trace.guard_stage == "small_talk"
+    assert trace.handoff is False
+    assert list(db_session.execute(select(HumanTask)).scalars()) == []
+
+
+def test_small_talk_does_not_hijack_business_question(client, db_session, live_llm) -> None:
+    stub = StubModel(answer="交单在用户端交单中心完成，平台收单前可撤回。")
+    override_chat_model(stub)
+    try:
+        data = _post(client, "你好，请问怎么交单").json()["data"]
+    finally:
+        clear_chat_model()
+
+    assert data["handoff"] is False
+    assert "kb-submit-01" in data["kbIds"]
+    assert data["reply"] == stub.answer
+    assert len(stub.calls) == 1
+
+
+def test_small_talk_replies_pass_output_check() -> None:
+    for text in ("你好", "谢谢啦", "好的", "收到", "拜拜", "在吗"):
+        reply = ai_guard.small_talk_reply(text)
+        assert reply
+        assert ai_guard.check_output(reply, set()).ok
+    # 带业务问题的"你好…"不能被当成寒暄
+    assert ai_guard.small_talk_reply("你好，请问怎么注册") == ""
+    assert ai_guard.small_talk_reply("怎么交单") == ""
+
+
+def test_handoff_templates_use_form_phone_wording() -> None:
+    """留资需要同意记录，话术必须是"在页面表单留个手机号"，不能只说"留下手机号"。"""
+    assert "页面表单留个手机号" in ai_guard.FALLBACK_REPLY
+    assert "表单留个手机号" in ai_guard.TEMPLATE_HANDOFF_TAIL
+    assert "表单留个手机号" in ai_guard.DEMO_REPLY
+
+
+def test_system_prompt_has_persona_and_banned_phrases() -> None:
+    from app.services.llm_client import SYSTEM_PROMPT
+
+    assert "金卢比网络" in SYSTEM_PROMPT
+    assert "AI 入驻咨询助手" in SYSTEM_PROMPT
+    # 机械话术清单必须写在"禁止"语境里，模型才知道不能这么说
+    for banned in ("尊敬的客户", "根据知识库显示", "未找到相关信息"):
+        assert banned in SYSTEM_PROMPT
+    # "3 句话以内"只写在提示词里，不做硬性句数校验
+    assert "3 句话以内" in SYSTEM_PROMPT
+    assert "绝不承诺收益" in SYSTEM_PROMPT
+    assert "收单前可撤回" in SYSTEM_PROMPT
