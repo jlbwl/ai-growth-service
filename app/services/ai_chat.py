@@ -30,19 +30,14 @@ from app.core.config import get_settings
 from app.core.errors import InvalidPayload, RateLimited
 from app.core.logging import get_logger, mask_phone
 from app.db.models import AiTrace, Conversation, HumanTask, Message
-from app.services import ai_guard, identity_verify, kb, kb_store, lead_capture
+from app.services import ai_guard, identity_verify, kb, kb_store, lead_capture, persona_router
 from app.services.conversation_state import reset_conversation_to_ai
 from app.services.llm_client import (
-    KF_PERSONA_ONBOARDING,
-    KF_PERSONA_SERVICE,
-    REFERRAL_TO_ONBOARDING,
-    REFERRAL_TO_SERVICE,
     ChatModel,
     Completion,
     LLMError,
     StreamingChatModel,
     build_user_prompt,
-    kf_persona,
     resolve_system_prompt,
 )
 from app.services.rate_limit import Decision, Limits, RateLimiter
@@ -84,47 +79,8 @@ HANDOFF_KEYWORDS = (
 
 _CN_MOBILE = re.compile(r"1[3-9]\d{9}")
 
-# ---------------------------------------------------------------- 微信客服跨账号边界
-# System Prompt 只是软约束：一旦知识库能召回，模型就会直接回答另一个账号的业务
-# （线上实测「金卢比网络客服」会给出完整的注册流程），所以要在检索/模型之前再做一次
-# 确定性引流。只收各自 System Prompt 里已写明要外转的窄问法，避免误伤本账号业务。
-_KF_REFERRAL_RULES: tuple[tuple[str, re.Pattern[str], str], ...] = (
-    (
-        KF_PERSONA_ONBOARDING,
-        re.compile(
-            r"做单.{0,4}(技巧|方法|思路|攻略|流程)"
-            r"|(交单|提交|上传).{0,2}(报错|失败|错误|不成功)"
-            r"|限三|不限三|三方(产品|单)"
-            r"|产品(规则|要求|政策)"
-            r"|结算(明细|记录|单号)"
-        ),
-        REFERRAL_TO_SERVICE,
-    ),
-    (
-        KF_PERSONA_SERVICE,
-        re.compile(
-            r"(怎么|如何|怎样|想|要)(注册|入驻)"
-            r"|(注册|入驻).{0,2}(准备|材料|流程|步骤|条件|要求|资质|入口)"
-            r"|新用户.{0,4}(注册|入驻)"
-        ),
-        REFERRAL_TO_ONBOARDING,
-    ),
-)
-
-
-def cross_account_referral(channel: str, open_kfid: str, text: str) -> str:
-    """微信客服双账号的跨域问法 → 固定引流话术；站内与未命中返回空串。
-
-    命中后不检索、不调模型、不转人工：这一步只负责把用户导到对的客服账号。
-    """
-    if channel != "wecom_kf":
-        return ""
-    persona = kf_persona(open_kfid)
-    value = (text or "").strip()
-    for rule_persona, pattern, reply in _KF_REFERRAL_RULES:
-        if rule_persona == persona and pattern.search(value):
-            return reply
-    return ""
+# 微信客服双账号不再"把客户踢给另一个客服"：客户留在当前对话框，
+# 由 persona_router 按本轮话题换人设（System Prompt）作答，详见该模块顶部说明。
 
 
 def redact_user_text(text: str, limit: int = 500) -> str:
@@ -438,6 +394,7 @@ def answer_question(
     top_score = 0.0
     model_name = ""
     first_token_ms = 0
+    persona_turn: Optional[persona_router.PersonaTurn] = None
 
     def emit_delta(chunk: str) -> None:
         """h5 流式增量；企微 kf 没有流式通道，一律忽略。"""
@@ -504,11 +461,6 @@ def answer_question(
         # ---- 客户明确要结束：回确认话术，清空上下文（不检索、不调模型、不转人工） ----
         stage = "closed"
         reply = ai_guard.CLOSE_REPLY
-    elif (referral := cross_account_referral(channel, open_kfid, text)):
-        # ---- 微信客服跨账号边界：固定引流话术，不检索、不调模型、不转人工 ----
-        stage = "cross_referral"
-        reason = "cross_account"
-        reply = referral
     else:
         # 有上下文的指代/确认短句不当作独立问题：不检索知识库，直接交给模型结合历史。
         continuation = bool(history) and ai_guard.is_contextual_short(text)
@@ -574,6 +526,17 @@ def answer_question(
                     direct = None
 
             if direct is None:
+                # 微信客服双账号：客户不换账号，按本轮话题换人设（System Prompt）作答。
+                # 顶部的话题领域只作关键词命不中时的兜底，避免为分类多调一次模型。
+                persona_turn = persona_router.decide(
+                    db,
+                    conversation_id=conv_id,
+                    channel=channel,
+                    open_kfid=open_kfid,
+                    text=text,
+                    kb_domains=hits[0].entry.domains if hits and hits[0].score >= 0.5 else (),
+                    now=when,
+                )
                 user_prompt = build_user_prompt(text, entries)
                 if not entries:
                     # 没有知识条目兜着，就必须收紧：只允许结合历史做口语化回应，
@@ -586,8 +549,10 @@ def answer_question(
                     )
                 # 只有真正发起模型调用才记录模型名：拦截/兜底的行 model 为空，便于统计"实际调用量"
                 model_name = getattr(model, "name", "") or settings.llm_model
-                # 人设按渠道 + open_kfid 选择：h5 单一人设，微信客服按客服账号分流
-                system_prompt = resolve_system_prompt(channel, open_kfid)
+                # 人设按渠道 + 本轮话题选择：h5 单一人设，微信客服在账号内换人设
+                system_prompt = resolve_system_prompt(
+                    channel, open_kfid, persona=persona_turn.persona
+                )
                 violation = ""
                 finish_reason = ""
                 try:
@@ -648,6 +613,11 @@ def answer_question(
 
     latency_ms = int((time.monotonic() - started) * 1000)
 
+    # 换人设后的首次作答补一句平滑过渡：客户不需要切账号、不需要点任何东西。
+    # 只在本轮真的给出了答案时补，兜底/拦截话术前面加这句只会更奇怪。
+    if persona_turn is not None and persona_turn.switched and stage == "ok":
+        reply = f"{persona_router.TRANSITION_LEAD}{reply}"
+
     # ---- 转人工意图：回复不变（仍用本次知识库答案），但标记 handoff 交人工 ----
     if not handoff and identity_turn.action == "none":
         matched = next((word for word in HANDOFF_KEYWORDS if word in text), "")
@@ -674,6 +644,8 @@ def answer_question(
     conv = _touch_conversation(
         db, conv_id, campaign_id, client_ip, handoff, when, channel, channel_user_key
     )
+    if persona_turn is not None:
+        persona_router.persist(conv, persona_turn)
     inbound_content = identity_turn.store_text or redact_user_text(text)
     inbound = _store_message(db, conv_id, "inbound", inbound_content, trace_id, when, channel)
     if identity_turn.phone:
@@ -725,7 +697,8 @@ def answer_question(
 
     # 日志只记 trace 与判定结果：问题原文（可能含手机号）不进日志
     logger.info(
-        "[ai] trace=%s conv=%s stage=%s reason=%s kb=%s handoff=%s ms=%d model=%s mode=%s",
+        "[ai] trace=%s conv=%s stage=%s reason=%s kb=%s handoff=%s ms=%d model=%s mode=%s"
+        " persona=%s switched=%s",
         trace_id,
         conv_id,
         stage,
@@ -735,6 +708,8 @@ def answer_question(
         latency_ms,
         model_name or "-",
         mode,
+        persona_turn.persona if persona_turn else "-",
+        persona_turn.switched if persona_turn else False,
     )
     return ChatResult(
         conversation_id=conv.id,

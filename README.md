@@ -159,14 +159,36 @@ python -m scripts.backfill_events --apply --mapping order_phone_hash.json
 | 3 输出校验 | `ai_guard.check_output` | 关键词/正则黑名单 + **数字白名单**（答案里的每个数字都必须来自本次命中的知识条目），命中整段替换兜底 |
 | 4 兜底转人工 | `ai_chat` | 召回为空/低置信/校验命中/模型异常 → 固定话术 + 写 `human_tasks` + 记录拦截原因 |
 
-**微信客服双账号人设**：仅 `channel=wecom_kf` 按 `open_kfid` 分流（`llm_client.resolve_system_prompt`）——
-`WECOM_KF_OPEN_KFID_SERVICE`（金卢比网络客服）走「业务答疑」人设，其余（含未知/缺失 `open_kfid`）
-回落「金卢比-入驻咨询」人设；站内 h5 始终用单一 `SYSTEM_PROMPT`。两套 prompt 共用同一段红线
-（不承诺收益/金额/时效、不编造审核环节、数字白名单、收单前可撤回、注入防护），
-代码层的输入拦截与输出校验对两套 prompt 完全一致。Prompt 是软约束（知识库能召回时模型会照答
-另一个账号的业务），因此两账号明确互斥的问法（如「入驻咨询」问交单报错/产品规则、
-「网络客服」问注册/入驻）在检索前由 `ai_chat.cross_account_referral` 直接回固定引流话术，
-不检索、不调模型、不转人工。
+**微信客服双账号：账号内换人设，不把客户踢给另一个客服**（`app/services/persona_router.py`）
+
+平台能力已实测确认（2026-12-17，生产租户，结论不是从文档推的）：
+
+| 探测 | 结果 |
+|---|---|
+| `kf/account/list` | 两个账号：`金卢比网络客服`、`金卢比-入驻咨询` |
+| 同一 `external_userid` 在两个账号下各查 `service_state/get` | 两条独立会话，各自 state 正常返回 → 会话身份是 `(open_kfid, external_userid)` 二元组 |
+| `service_state/trans` 塞入 `target_open_kfid` | `errcode=0` 但**只作用于原来的 open_kfid**（多余字段被忽略），会话没有换账号 |
+| `trans` 的目标只能是 `servicer_userid` | `servicer/list` 必须按 `open_kfid` 查，拿到的是**本账号**接待人员（实测入驻账号 1 人、网络客服 0 人） |
+| 状态机 | 2→1、2→4 均返回 `95016 not allow transition state`，只有 2→3（指定本账号接待人员）合法 |
+
+结论：**微信客服不支持跨账号转接**，只能在同一账号内指派接待人员。因此不做"请去找另一个客服"，
+改成客户留在当前对话框、由当前账号换人设作答：
+
+1. 收到消息先判话题：`persona_router.classify` 关键词优先（入驻类 / 业务做单类），
+   一个都没命中才用本次命中知识条目的 `domains` 兜底——不额外调一次模型分类；
+2. 话题与本账号人设不一致时，**本轮 System Prompt 换成另一套人设**（`resolve_system_prompt(..., persona=)`），
+   客户不切账号、不点任何东西；
+3. 首次切换补一句过渡话术 `persona_router.TRANSITION_LEAD`（"这个问题我这边也能答，稍等哈～"），
+   只在这一轮真的作答（`stage=ok`）时拼一次，同一话题不重复；
+4. 粘性窗口 `WECOM_KF_PERSONA_STICKY_SECONDS`（默认 1800s）：窗口内模糊追问不重新判人设，
+   到期回落本账号默认人设；
+5. 防横跳：同一会话切换次数超过 `WECOM_KF_PERSONA_MAX_SWITCHES`（默认 2）就锁回本账号默认人设
+   继续正常答疑——不甩人工、也不提示"正在转接"。
+
+状态存在 `conversations.persona / persona_switched_at / persona_switches`（迁移 `0013_kf_persona`），
+结束会话/交还 AI 时一起清空。红线与其它渠道完全一致：四层防线、数字白名单、`收单前可撤回`、
+渠道话术校验（`check_channel_output`）、身份验证流程、服务承诺禁令都照旧生效。
+
 
 **转人工后的出口（客户不用记暗语）**：命中转人工时，先发回复 + 一条可点菜单
 （`send_msg` + `msgtype=msgmenu`：「继续问AI」/「等人工联系我」），**先不 trans**，

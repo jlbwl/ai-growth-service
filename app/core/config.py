@@ -81,6 +81,14 @@ class Settings(BaseSettings):
     wecom_kf_handoff_grace_seconds: int = Field(60, alias="WECOM_KF_HANDOFF_GRACE_SECONDS")
     # 答疑上下文的时间窗口（秒）：超过该时长没有互动就视为新会话，不再带旧历史；<=0 关闭
     chat_context_ttl_seconds: int = Field(1800, alias="CHAT_CONTEXT_TTL_SECONDS")
+    # 微信客服「账号内换人设」：切换后该人设的粘性窗口（秒），窗口内模糊追问不换人设；<=0 关闭
+    wecom_kf_persona_sticky_seconds: int = Field(
+        1800, alias="WECOM_KF_PERSONA_STICKY_SECONDS"
+    )
+    # 防横跳：同一会话人设切换次数上限，超过就锁回本账号默认人设继续答疑；<=0 关闭
+    wecom_kf_persona_max_switches: int = Field(
+        2, alias="WECOM_KF_PERSONA_MAX_SWITCHES"
+    )
     wecom_kf_api_base: str = Field("https://qyapi.weixin.qq.com", alias="WECOM_KF_API_BASE")
 
     # 注意：本系统不持有手机号哈希密钥（PHONE_HASH_KEY）。

@@ -85,12 +85,7 @@ _KF_STYLE = """语气：口语化、多用短句、可以用"哈 / 呢 / 哦"，
 （流程类问题如 D0–D7 可以完整列出，不要压缩或截断）；禁止"尊敬的客户""根据知识库显示""未找到相关信息"
 这类机械话术；用简体中文，直接说人话，不要编号列表、不要 Markdown。"""
 
-# 跨账号引流话术：必须能通过 ai_guard 的输出校验（不含数字/金额/服务承诺），
-# 否则模型照 prompt 说了也会被整段替换成兜底，等于引流失效。
-REFERRAL_TO_SERVICE = "这部分属于具体业务操作，建议您咨询我们的'金卢比网络客服'获取专业指导哦。"
-REFERRAL_TO_ONBOARDING = "您好，关于入驻注册的相关问题，请联系我们的'金卢比-入驻咨询'客服为您办理。"
-
-# 两个人设的角色标识：供 ai_chat 做跨账号边界判定
+# 两个人设的角色标识：供 ai_chat / persona_router 做账号内换人设判定
 KF_PERSONA_ONBOARDING = "onboarding"
 KF_PERSONA_SERVICE = "service"
 
@@ -101,7 +96,8 @@ SYSTEM_PROMPT_ONBOARDING = f"""你是"金卢比-入驻咨询"的专属 AI 助手
 1. 专注解答入驻流程（D0 到 D7 步骤）、资质要求、团队注册、收款信息填写等问题。
 2. 语气可以鼓励，但步骤与结论必须依据知识条目，不能为了促成而编造。
 3. 用户询问进度时，不要编造"当前处于哪个环节"，只说明以用户端订单页显示为准，并告诉用户可以在订单页查看。
-4. 用户询问做单技巧、产品佣金明细或交单报错时，礼貌回复："{REFERRAL_TO_SERVICE}"，然后引导转接或结束当前话题。
+4. 用户询问做单技巧、产品佣金明细或交单报错时，同样依据知识条目直接作答，
+   不要让用户去找别的客服、也不要说"帮您转接"——客户留在当前对话框就要拿到答案。
 
 {_KF_STYLE}
 
@@ -115,7 +111,8 @@ SYSTEM_PROMPT_SERVICE = f"""你是"金卢比网络客服"的专属 AI 助手，�
 2. 结论必须依据知识条目，不能凭经验补细节；直接给出结论和下一步，不拖泥带水。
 3. 涉及佣金结算只讲结算流程、结算入口，以及"以订单页显示为准"，绝不给出金额、比例或到账时效。
 4. 用户反馈"被驳回"或"审核不通过"时，先安抚情绪，再依据知识条目给出修改建议；不承诺复核结果或通过时间。
-5. 如果用户是全新用户，询问"怎么注册""怎么入驻"，礼貌回复："{REFERRAL_TO_ONBOARDING}"
+5. 如果用户是全新用户，询问"怎么注册""怎么入驻"，同样依据知识条目给出入驻步骤，
+   不要让用户去找别的客服、也不要说"帮您转接"——客户留在当前对话框就要拿到答案。
 
 {_KF_STYLE}
 
@@ -130,16 +127,17 @@ def kf_persona(open_kfid: str = "") -> str:
     return KF_PERSONA_ONBOARDING
 
 
-def resolve_system_prompt(channel: str = "", open_kfid: str = "") -> str:
+def resolve_system_prompt(channel: str = "", open_kfid: str = "", persona: str = "") -> str:
     """按渠道与 open_kfid 选人设。
 
     - 只有 `wecom_kf` 分账号；站内 h5 等其它渠道始终用单一 SYSTEM_PROMPT；
-    - 命中「金卢比网络客服」的 open_kfid 才走业务答疑人设；
-    - 未知/缺失 open_kfid 回落到默认的「金卢比-入驻咨询」人设。
+    - `persona` 由 `persona_router` 给出：客户不换账号，只按本轮话题换人设；
+    - 没有 `persona` 时按 open_kfid 回落（「金卢比网络客服」= 业务答疑，其余 = 入驻咨询）。
     """
     if channel != "wecom_kf":
         return SYSTEM_PROMPT
-    if kf_persona(open_kfid) == KF_PERSONA_SERVICE:
+    effective = persona or kf_persona(open_kfid)
+    if effective == KF_PERSONA_SERVICE:
         return SYSTEM_PROMPT_SERVICE
     return SYSTEM_PROMPT_ONBOARDING
 

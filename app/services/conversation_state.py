@@ -76,6 +76,10 @@ def reset_conversation_to_ai(
     conv.handoff_at = None
     if reset_context:
         conv.context_reset_at = when
+        # 换人设的粘性状态也一起清：新话题应该从本账号默认人设重新判断
+        conv.persona = ""
+        conv.persona_switched_at = None
+        conv.persona_switches = 0
     db.commit()
     logger.info(
         "[conv] 结束会话/交还AI conv=%s reason=%s kf_ended=%s reset_context=%s",

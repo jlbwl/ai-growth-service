@@ -54,6 +54,12 @@ class Conversation(Base):
     # 上下文清空标记：结束咨询/交还 AI 时写入，recent_history 只取该时刻之后的消息，
     # 这样"清空上下文"不需要删历史消息（keep-alive 与审计都要留痕）
     context_reset_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    # 微信客服「账号内换人设」：客户不切客服账号，只把本轮 System Prompt 换成对应话题那套。
+    # persona 存本轮生效的人设（onboarding / service），空串=沿用账号默认；
+    # persona_switched_at 是最近一次切换时刻（粘性窗口从这里算），persona_switches 是累计切换次数（防横跳）。
+    persona: Mapped[str] = mapped_column(String(16), nullable=False, default="")
+    persona_switched_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    persona_switches: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     # 来源 IP 的不可逆摘要（只做风控复核，不存原始 IP）
     client_ip_hash: Mapped[str] = mapped_column(String(32), nullable=False, default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow)
