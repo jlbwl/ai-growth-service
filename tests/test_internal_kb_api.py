@@ -48,6 +48,25 @@ def test_list_entries_returns_seed_and_published(client) -> None:
     assert all("enabled" in item for item in data["entries"])
 
 
+def test_canonical_path_strips_root_path() -> None:
+    from starlette.requests import Request
+
+    from app.core.internal_auth import canonical_path
+
+    scope = {
+        "type": "http",
+        "method": "GET",
+        "path": "/growth-api/internal/v1/kb/entries",
+        "root_path": "/growth-api",
+        "query_string": b"",
+        "headers": [],
+    }
+    assert canonical_path(Request(scope), "/growth-api") == "/internal/v1/kb/entries"
+    assert canonical_path(Request({**scope, "path": "/internal/v1/kb/entries"}), "") == (
+        "/internal/v1/kb/entries"
+    )
+
+
 def test_update_and_publish_flow(client) -> None:
     body = json.dumps(
         {"title": "交单中心怎么用", "body": "交单在用户端交单中心完成，平台收单前可撤回。"},

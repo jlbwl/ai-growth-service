@@ -73,6 +73,19 @@ def build_canonical(
     return "\n".join([method.upper(), path, canonical_query(query), timestamp, nonce, sha256_hex(body)])
 
 
+def canonical_path(request: Request, root_path: str) -> str:
+    """签名路径统一为应用内路径：剥掉 uvicorn `--root-path` 前缀。
+
+    线上 uvicorn 带 `--root-path /growth-api`，`request.url.path` 会带该前缀；
+    而 promo 侧按契约签的是 `/internal/v1/kb/*`，两侧必须逐字节一致。
+    """
+    path = request.scope.get("path") or request.url.path
+    root = (root_path or "").rstrip("/")
+    if root and path.startswith(root + "/"):
+        return path[len(root) :]
+    return path
+
+
 def sign(secret: str, canonical: str) -> str:
     return hmac.new(secret.encode("utf-8"), canonical.encode("utf-8"), hashlib.sha256).hexdigest()
 
@@ -140,7 +153,12 @@ async def require_internal_auth(request: Request, db: Session = Depends(get_db))
 
     body = await request.body()
     canonical = build_canonical(
-        request.method, request.url.path, request.url.query, timestamp, nonce, body
+        request.method,
+        canonical_path(request, settings.root_path),
+        request.url.query,
+        timestamp,
+        nonce,
+        body,
     )
     if not verify_signature(keys, key_id, signature, canonical):
         logger.warning("[internal] 验签失败 path=%s keyId=%s", request.url.path, key_id[:16])
