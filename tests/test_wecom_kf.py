@@ -1,0 +1,321 @@
+"""微信客服（kf）接入：验签/解密、回调拉取落库、AI 回复、转人工、主动发送。
+
+这里全部用"流程桩"验证协议细节：AES/签名按企微规则真实计算，
+但企微 HTTP 接口用 StubKfClient 替换（不发真实请求、不需要真实凭据）。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+
+import pytest
+
+from app.core.wecom_crypto import WeComCrypto, WeComCryptoError
+from app.db import wecom_models  # noqa: F401  确保建表时收录 kf 两张表
+from app.db.models import Conversation, HumanTask, Message
+from app.db.session import get_session_factory
+from app.services import wecom_kf_flow
+from tests.conftest import StubModel, sign_internal
+
+TOKEN = "kf-token-for-test-only"
+# 只为测试构造的 43 位 EncodingAESKey（解码后 32 字节），与线上凭据无关
+AES_KEY = "A" * 43
+CORP_ID = "wwtestcorp0001"
+OPEN_KFID = "wkTESTKF01"
+EXTERNAL = "wmExternalUser01"
+SYNC_TOKEN = "sync-token-1"
+
+INNER_TEXT_ANSWER = "请先在用户端用手机号登录完成注册，首次注册会自动创建团队与收款卡。"
+
+
+class StubKfClient:
+    """可编程的企微接口桩：只覆盖被调用的四个方法。"""
+
+    def __init__(self) -> None:
+        self.batches: list[dict] = []
+        self.sync_calls: list[tuple] = []
+        self.sent: list[tuple] = []
+        self.trans: list[tuple] = []
+        self.fail_send = False
+
+    def sync_msg(self, cursor: str, token: str, open_kfid: str = "", limit: int = 1000) -> dict:
+        self.sync_calls.append((cursor, token, open_kfid, limit))
+        if self.batches:
+            return self.batches.pop(0)
+        return {"msg_list": [], "has_more": False, "next_cursor": cursor}
+
+    def send_text(self, external_userid: str, open_kfid: str, content: str) -> str:
+        if self.fail_send:
+            from app.services.wecom_kf_client import WeComKfError
+
+            raise WeComKfError("send_msg errcode=95001")
+        self.sent.append((external_userid, open_kfid, content))
+        return f"out_{len(self.sent)}"
+
+    def trans_service_state(
+        self, external_userid: str, open_kfid: str, service_state: int, servicer_userid: str = ""
+    ) -> dict:
+        self.trans.append((external_userid, open_kfid, service_state, servicer_userid))
+        return {"errcode": 0}
+
+
+@pytest.fixture(autouse=True)
+def _clean_kf_tables():
+    session = get_session_factory()()
+    try:
+        for model in (wecom_models.WeComKfInbound, wecom_models.WeComKfCursor):
+            session.query(model).delete()
+        session.commit()
+    finally:
+        session.close()
+    yield
+
+
+@pytest.fixture()
+def kf_settings(monkeypatch):
+    from app.core.config import get_settings
+
+    monkeypatch.setenv("WECOM_MODE", "kf")
+    monkeypatch.setenv("WECOM_CORP_ID", CORP_ID)
+    monkeypatch.setenv("WECOM_TOKEN", TOKEN)
+    monkeypatch.setenv("WECOM_AES_KEY", AES_KEY)
+    monkeypatch.setenv("WECOM_KF_SECRET", "kf-secret-for-test")
+    monkeypatch.setenv("WECOM_KF_OPEN_KFID", OPEN_KFID)
+    monkeypatch.setenv("WECOM_KF_HANDOFF_SERVICER", "")
+    get_settings.cache_clear()
+    yield
+    get_settings.cache_clear()
+
+
+@pytest.fixture()
+def kf_stub():
+    from app.api.wecom import get_kf_client
+    from app.main import app
+
+    stub = StubKfClient()
+    app.dependency_overrides[get_kf_client] = lambda: stub
+    try:
+        yield stub
+    finally:
+        app.dependency_overrides.pop(get_kf_client, None)
+
+
+def _crypto() -> WeComCrypto:
+    return WeComCrypto(TOKEN, AES_KEY, CORP_ID)
+
+
+def _event_xml() -> str:
+    return (
+        f"<xml><ToUserName><![CDATA[{CORP_ID}]]></ToUserName>"
+        "<CreateTime>1700000000</CreateTime>"
+        "<MsgType><![CDATA[event]]></MsgType>"
+        "<Event><![CDATA[kf_msg_or_event]]></Event>"
+        f"<Token><![CDATA[{SYNC_TOKEN}]]></Token>"
+        f"<OpenKfId><![CDATA[{OPEN_KFID}]]></OpenKfId></xml>"
+    )
+
+
+def _envelope(inner: str, timestamp: str = "1700000002", nonce: str = "nonce-kf-1") -> tuple[dict, bytes]:
+    encrypt = _crypto().encrypt(inner)
+    signature = _crypto().signature(timestamp, nonce, encrypt)
+    body = (
+        f"<xml><ToUserName><![CDATA[{CORP_ID}]]></ToUserName>"
+        f"<Encrypt><![CDATA[{encrypt}]]></Encrypt></xml>"
+    ).encode()
+    return {"msg_signature": signature, "timestamp": timestamp, "nonce": nonce}, body
+
+
+def _text_item(msgid: str, content: str) -> dict:
+    return {
+        "msgid": msgid,
+        "open_kfid": OPEN_KFID,
+        "external_userid": EXTERNAL,
+        "send_time": 1700000000,
+        "origin": 3,
+        "msgtype": "text",
+        "text": {"content": content},
+    }
+
+
+def _image_item(msgid: str) -> dict:
+    return {
+        "msgid": msgid,
+        "open_kfid": OPEN_KFID,
+        "external_userid": EXTERNAL,
+        "send_time": 1700000000,
+        "origin": 3,
+        "msgtype": "image",
+        "image": {"media_id": "media-1"},
+    }
+
+
+def _post_event(client, stub: StubKfClient, items: list[dict]):
+    stub.batches = [{"msg_list": items, "has_more": False, "next_cursor": "cursor-next"}]
+    params, body = _envelope(_event_xml())
+    return client.post(
+        "/wecom/callback/kf", params=params, content=body, headers={"Content-Type": "text/xml"}
+    )
+
+
+# ---------------------------------------------------------------- 协议层
+def test_crypto_roundtrip_and_receive_id_check() -> None:
+    crypto = _crypto()
+    encrypt = crypto.encrypt("你好-客户")
+    assert crypto.decrypt(encrypt) == "你好-客户"
+
+    with pytest.raises(WeComCryptoError):
+        WeComCrypto(TOKEN, AES_KEY, "wwOtherCorp").decrypt(encrypt)
+
+    with pytest.raises(WeComCryptoError):
+        crypto.decrypt(encrypt[:-8] + "AAAAAAAA")
+
+
+def test_signature_matches_wecom_sha1_rule() -> None:
+    crypto = _crypto()
+    timestamp, nonce, encrypt = "1700000000", "nonce-1", "cipher-text"
+    expected = hashlib.sha1(  # noqa: S324 企微签名规范固定 sha1，这里是在复算期望值
+        "".join(sorted([TOKEN, timestamp, nonce, encrypt])).encode()
+    ).hexdigest()
+    assert crypto.signature(timestamp, nonce, encrypt) == expected
+    assert crypto.verify(expected, timestamp, nonce, encrypt) is True
+    assert crypto.verify(expected, timestamp, "other-nonce", encrypt) is False
+
+
+def test_url_verification_returns_decrypted_echostr(client, kf_settings) -> None:
+    crypto = _crypto()
+    echostr = crypto.encrypt("echo-plain-123456")
+    params = {
+        "msg_signature": crypto.signature("1700000001", "nonce-get", echostr),
+        "timestamp": "1700000001",
+        "nonce": "nonce-get",
+        "echostr": echostr,
+    }
+    resp = client.get("/wecom/callback/kf", params=params)
+    assert resp.status_code == 200
+    assert resp.text == "echo-plain-123456"
+
+    params["msg_signature"] = "0" * 40
+    assert client.get("/wecom/callback/kf", params=params).status_code == 401
+
+
+def test_callback_rejects_bad_signature(client, kf_settings, kf_stub) -> None:
+    params, body = _envelope(_event_xml())
+    params["msg_signature"] = "f" * 40
+    resp = client.post("/wecom/callback/kf", params=params, content=body)
+    assert resp.status_code == 401
+    assert kf_stub.sync_calls == []
+
+
+# ---------------------------------------------------------------- 入站 → AI
+def test_callback_stores_messages_and_replies_with_ai(
+    client, kf_settings, kf_stub, monkeypatch, live_llm
+) -> None:
+    model = StubModel(answer=INNER_TEXT_ANSWER)
+    monkeypatch.setattr(wecom_kf_flow, "get_chat_model", lambda: model)
+
+    resp = _post_event(client, kf_stub, [_text_item("kf-msg-1", "怎么交单")])
+    assert resp.status_code == 200
+    assert resp.text == "success"
+
+    # 先落库：入站消息进队列并标记完成
+    session = get_session_factory()()
+    try:
+        row = session.get(wecom_models.WeComKfInbound, "kf-msg-1")
+        assert row is not None and row.status == "done" and row.origin == 3
+        cursor = session.get(wecom_models.WeComKfCursor, OPEN_KFID)
+        assert cursor is not None and cursor.cursor == "cursor-next"
+
+        conv = session.get(Conversation, wecom_kf_flow.conversation_id(OPEN_KFID, EXTERNAL))
+        assert conv is not None and conv.channel == "wecom_kf"
+        assert conv.channel_user_id == EXTERNAL
+
+        messages = session.query(Message).filter(Message.conversation_id == conv.id).all()
+        assert {m.direction for m in messages} == {"inbound", "outbound"}
+        assert session.query(HumanTask).count() == 0
+    finally:
+        session.close()
+
+    assert kf_stub.sent == [(EXTERNAL, OPEN_KFID, INNER_TEXT_ANSWER)]
+    assert kf_stub.trans == []
+    assert kf_stub.sync_calls[0][1] == SYNC_TOKEN
+
+
+def test_handoff_writes_task_and_transfers_to_human(client, kf_settings, kf_stub) -> None:
+    # 测试环境 LLM_ENABLED=false → 演示模式必定 handoff，正好覆盖转人工路径
+    resp = _post_event(
+        client, kf_stub, [_text_item("kf-msg-2", "怎么交单"), _text_item("kf-msg-3", "还有别的吗")]
+    )
+    assert resp.status_code == 200
+
+    session = get_session_factory()()
+    try:
+        conv = session.get(Conversation, wecom_kf_flow.conversation_id(OPEN_KFID, EXTERNAL))
+        assert conv is not None and conv.status == "handoff" and conv.handoff_at is not None
+        tasks = session.query(HumanTask).all()
+        assert len(tasks) == 1 and tasks[0].status == "pending"
+        statuses = {
+            row.msgid: row.status for row in session.query(wecom_models.WeComKfInbound).all()
+        }
+        assert statuses == {"kf-msg-2": "done", "kf-msg-3": "skipped"}
+    finally:
+        session.close()
+
+    # 转入待接入池（未配置接待人 → service_state=3），且转人工后 AI 不再插话
+    assert kf_stub.trans == [(EXTERNAL, OPEN_KFID, 3, "")]
+    assert len(kf_stub.sent) == 1
+
+
+def test_non_text_message_goes_to_human_without_ai(client, kf_settings, kf_stub) -> None:
+    resp = _post_event(client, kf_stub, [_image_item("kf-msg-4")])
+    assert resp.status_code == 200
+
+    session = get_session_factory()()
+    try:
+        tasks = session.query(HumanTask).all()
+        assert len(tasks) == 1 and tasks[0].reason == "kf_image"
+    finally:
+        session.close()
+
+    assert kf_stub.sent == [(EXTERNAL, OPEN_KFID, wecom_kf_flow.NON_TEXT_REPLY)]
+    assert kf_stub.trans == [(EXTERNAL, OPEN_KFID, 3, "")]
+
+
+def test_sync_msg_failure_returns_500_for_wecom_retry(client, kf_settings, kf_stub) -> None:
+    class BrokenStub(StubKfClient):
+        def sync_msg(self, cursor, token, open_kfid="", limit=1000):  # noqa: ANN001
+            from app.services.wecom_kf_client import WeComKfError
+
+            raise WeComKfError("sync_msg errcode=40001")
+
+    from app.api.wecom import get_kf_client
+    from app.main import app
+
+    app.dependency_overrides[get_kf_client] = lambda: BrokenStub()
+    try:
+        params, body = _envelope(_event_xml())
+        resp = client.post("/wecom/callback/kf", params=params, content=body)
+        assert resp.status_code == 500
+    finally:
+        app.dependency_overrides.pop(get_kf_client, None)
+
+
+# ---------------------------------------------------------------- 主动发送
+def test_internal_send_requires_hmac(client, kf_settings, kf_stub) -> None:
+    payload = {"externalUserId": EXTERNAL, "openKfId": OPEN_KFID, "text": "你好"}
+    body = json.dumps(payload, ensure_ascii=False).encode()
+    assert client.post("/internal/v1/kf/messages", content=body).status_code == 401
+
+    headers = sign_internal("POST", "/internal/v1/kf/messages", body=body)
+    resp = client.post("/internal/v1/kf/messages", content=body, headers=headers)
+    assert resp.status_code == 200
+    assert resp.json()["data"]["msgId"] == "out_1"
+    assert kf_stub.sent == [(EXTERNAL, OPEN_KFID, "你好")]
+
+
+def test_internal_send_rejects_empty_text(client, kf_settings, kf_stub) -> None:
+    body = json.dumps({"externalUserId": EXTERNAL, "text": "  "}).encode()
+    headers = sign_internal("POST", "/internal/v1/kf/messages", body=body)
+    resp = client.post("/internal/v1/kf/messages", content=body, headers=headers)
+    assert resp.status_code == 400
+    assert resp.json()["code"] == 6006

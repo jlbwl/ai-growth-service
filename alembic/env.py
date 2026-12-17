@@ -8,6 +8,7 @@ from sqlalchemy import engine_from_config, pool
 
 from alembic import context
 from app.core.config import get_settings
+from app.db import wecom_models  # noqa: F401  仅为了让 Base.metadata 收录新增表
 from app.db.models import Base
 
 config = context.config

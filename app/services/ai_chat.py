@@ -115,19 +115,29 @@ def ip_hash(client_ip: str) -> str:
 
 
 def _touch_conversation(
-    db: Session, conversation_id: str, campaign_id: str, client_ip: str, handoff: bool, when
+    db: Session,
+    conversation_id: str,
+    campaign_id: str,
+    client_ip: str,
+    handoff: bool,
+    when,
+    channel: str = CHANNEL,
+    channel_user_id: str = "",
 ) -> Conversation:
     conv = db.get(Conversation, conversation_id)
     if conv is None:
         conv = Conversation(
             id=conversation_id,
-            channel=CHANNEL,
+            channel=channel,
+            channel_user_id=(channel_user_id or None),
             campaign_id=(campaign_id or "")[:64],
             status="open",
             client_ip_hash=ip_hash(client_ip),
             created_at=when,
         )
         db.add(conv)
+    elif channel_user_id and not conv.channel_user_id:
+        conv.channel_user_id = channel_user_id
     conv.last_message_at = when
     if handoff and conv.handoff_at is None:
         conv.handoff_at = when
@@ -136,14 +146,20 @@ def _touch_conversation(
 
 
 def _store_message(
-    db: Session, conversation_id: str, direction: str, content: str, trace_id: str, when
+    db: Session,
+    conversation_id: str,
+    direction: str,
+    content: str,
+    trace_id: str,
+    when,
+    channel: str = CHANNEL,
 ) -> Message:
     message = Message(
         id=new_id("msg"),
         conversation_id=conversation_id,
-        channel=CHANNEL,
+        channel=channel,
         direction=direction,
-        provider_msg_id=f"{CHANNEL}:{direction}:{uuid.uuid4().hex}",
+        provider_msg_id=f"{channel}:{direction}:{uuid.uuid4().hex}",
         content=content,
         occurred_at=when,
         trace_id=trace_id,
@@ -162,6 +178,8 @@ def answer_question(
     client_ip: str = "",
     model: Optional[ChatModel] = None,
     limiter: Optional[RateLimiter] = None,
+    channel: str = CHANNEL,
+    channel_user_id: str = "",
 ) -> ChatResult:
     text = (question or "").strip()
     if not text:
@@ -253,9 +271,11 @@ def answer_question(
     latency_ms = int((time.monotonic() - started) * 1000)
 
     # ---- 第 4 层：落库（会话/消息/trace/人工任务）----
-    conv = _touch_conversation(db, conv_id, campaign_id, client_ip, handoff, when)
-    inbound = _store_message(db, conv_id, "inbound", redact_user_text(text), trace_id, when)
-    _store_message(db, conv_id, "outbound", reply, trace_id, when)
+    conv = _touch_conversation(
+        db, conv_id, campaign_id, client_ip, handoff, when, channel, channel_user_id
+    )
+    inbound = _store_message(db, conv_id, "inbound", redact_user_text(text), trace_id, when, channel)
+    _store_message(db, conv_id, "outbound", reply, trace_id, when, channel)
 
     db.add(
         AiTrace(

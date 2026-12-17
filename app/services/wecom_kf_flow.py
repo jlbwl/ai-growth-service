@@ -1,0 +1,372 @@
+"""微信客服（kf）入站编排：验签 → 解密 → 拉取落库 → AI 回复 / 转人工。
+
+为什么是"回调 + 拉取"两段式：企微回调只告诉你"这个客服账号有新消息"，
+正文必须拿回调里的 Token 去 `sync_msg` 拉；消息有服务端保留期，
+所以顺序固定为**先落库（wecom_kf_inbound）再处理**，处理失败也能重放。
+
+处理策略（与站内答疑共用同一套四层防线与限流，不另起一套判定）：
+- 只有 `origin=3`（客户发送）且 `msgtype=text` 的才进 AI；图片/语音等直接转人工；
+- AI 回复直接复用 `ai_chat.answer_question`，因此输入拦截、知识库检索、
+  System Prompt、输出校验、限流、trace、`human_tasks` 全部一致；
+- `handoff=True` 时除了落 `human_tasks`，还要把会话转入"待接入池"（或指定接待人），
+  否则企微工作台里这条会话不会出现在人工待接列表——转人工就等于沉底；
+- 会话一旦转人工（`conversations.status=handoff`），后续客户消息只记账不再由 AI 插话，
+  等人工处理，避免"AI 和客服同时回"。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import threading
+import xml.etree.ElementTree as ET
+from datetime import datetime
+from typing import Any, Dict, List, Optional
+
+from sqlalchemy.orm import Session
+
+from app.core.clock import now_cn
+from app.core.config import Settings, get_settings
+from app.core.errors import InvalidPayload, RateLimited
+from app.core.logging import get_logger
+from app.core.wecom_crypto import WeComCrypto, WeComCryptoError
+from app.db.models import Conversation, HumanTask, Message
+from app.db.wecom_models import WeComKfCursor, WeComKfInbound
+from app.services.ai_chat import GREETING_DEMO, GREETING_LIVE, answer_question, ip_hash, new_id
+from app.services.llm_client import ChatModel, get_chat_model
+from app.services.wecom_kf_client import WeComKfClient, WeComKfError
+
+logger = get_logger(__name__)
+
+CHANNEL = "wecom_kf"
+CALLBACK_EVENT = "kf_msg_or_event"
+MAX_CALLBACK_BYTES = 64 * 1024
+MAX_SYNC_PAGES = 5
+ORIGIN_CUSTOMER = 3
+
+NON_TEXT_REPLY = "目前只支持文字提问，这条内容我已转给人工客服处理。"
+RATE_LIMIT_REPLY = "提问有点频繁，请稍后再发一次。"
+
+_process_lock = threading.Lock()
+
+
+# ---------------------------------------------------------------- 解密 / 解析
+def _parse_xml(text: str) -> Dict[str, str]:
+    """企微回调是最简单的扁平 XML；不引入 defusedxml，但先挡实体注入。"""
+    if "<!DOCTYPE" in text.upper() or "<!ENTITY" in text.upper():
+        raise WeComCryptoError("回调 XML 含不允许的实体声明")
+    try:
+        # noqa 说明：已在上面拒绝 DOCTYPE/ENTITY，且回调体限长；ET 默认不解析外部实体
+        root = ET.fromstring(text)  # noqa: S314
+    except ET.ParseError as exc:
+        raise WeComCryptoError("回调 XML 解析失败") from exc
+    return {child.tag: (child.text or "").strip() for child in root}
+
+
+def crypto_from_settings(settings: Settings) -> WeComCrypto:
+    return WeComCrypto(settings.wecom_token, settings.wecom_aes_key, settings.wecom_corp_id)
+
+
+def decrypt_callback(
+    settings: Settings, msg_signature: str, timestamp: str, nonce: str, raw_body: bytes
+) -> Dict[str, str]:
+    """校验签名 → 解出 Encrypt → 解密 → 返回明文 XML 的字段。"""
+    if not raw_body:
+        raise WeComCryptoError("回调体为空")
+    if len(raw_body) > MAX_CALLBACK_BYTES:
+        raise WeComCryptoError("回调体过大")
+    outer = _parse_xml(raw_body.decode("utf-8", "replace"))
+    encrypt = outer.get("Encrypt", "")
+    if not encrypt:
+        raise WeComCryptoError("回调体缺少 Encrypt")
+    crypto = crypto_from_settings(settings)
+    if not crypto.verify(msg_signature, timestamp, nonce, encrypt):
+        raise WeComCryptoError("回调签名不匹配")
+    return _parse_xml(crypto.decrypt(encrypt))
+
+
+# ---------------------------------------------------------------- 会话与消息
+def conversation_id(open_kfid: str, external_userid: str) -> str:
+    """同一客服账号下的同一客户固定一个会话，重启/重推都不会裂成多条。"""
+    digest = hashlib.sha256(f"{open_kfid}|{external_userid}".encode()).hexdigest()[:24]
+    return f"conv_kf_{digest}"
+
+
+def _pseudo_ip(external_userid: str) -> str:
+    """kf 拿不到客户真实 IP（回调来自企微服务器）；用外部 id 当"来源"维度，
+    让限流的 IP 桶退化成"单客户节奏"兜底，而不是把全体客户算成一个来源。"""
+    return f"wecom_kf:{external_userid}"
+
+
+def _ensure_conversation(
+    db: Session, conv_id: str, open_kfid: str, external_userid: str, when: datetime
+) -> Conversation:
+    conv = db.get(Conversation, conv_id)
+    if conv is None:
+        conv = Conversation(
+            id=conv_id,
+            channel=CHANNEL,
+            channel_user_id=external_userid,
+            campaign_id=f"kf:{open_kfid}"[:64],
+            status="open",
+            client_ip_hash=ip_hash(_pseudo_ip(external_userid)),
+            created_at=when,
+        )
+        db.add(conv)
+        db.flush()
+    conv.last_message_at = when
+    return conv
+
+
+def _store_message(
+    db: Session,
+    conv_id: str,
+    direction: str,
+    content: str,
+    provider_msg_id: str,
+    when: datetime,
+) -> None:
+    db.add(
+        Message(
+            id=new_id("msg"),
+            conversation_id=conv_id,
+            channel=CHANNEL,
+            direction=direction,
+            provider_msg_id=provider_msg_id[:128],
+            content=content,
+            occurred_at=when,
+            created_at=when,
+        )
+    )
+
+
+# ---------------------------------------------------------------- 拉取落库
+def pull_messages(
+    db: Session, client: WeComKfClient, open_kfid: str, sync_token: str, limit: int = 100
+) -> int:
+    """把该客服账号的新消息全部落进队列表，返回新增条数（重复拉到的跳过）。"""
+    if not open_kfid or not sync_token:
+        logger.warning("[kf] 回调缺少 open_kfid 或 token，跳过拉取")
+        return 0
+
+    state = db.get(WeComKfCursor, open_kfid)
+    cursor = state.cursor if state is not None else ""
+    stored = 0
+    seen: set[str] = set()
+    for _ in range(MAX_SYNC_PAGES):
+        data = client.sync_msg(cursor=cursor, token=sync_token, open_kfid=open_kfid, limit=limit)
+        for item in data.get("msg_list") or []:
+            if not isinstance(item, dict):
+                continue
+            msgid = str(item.get("msgid") or "")
+            if msgid in seen:
+                continue
+            seen.add(msgid)
+            if _store_inbound(db, item):
+                stored += 1
+        cursor = str(data.get("next_cursor") or cursor or "")
+        if not data.get("has_more"):
+            break
+
+    if state is None:
+        state = WeComKfCursor(open_kfid=open_kfid, cursor=cursor, updated_at=now_cn())
+        db.add(state)
+    else:
+        state.cursor = cursor
+        state.updated_at = now_cn()
+    db.commit()
+    return stored
+
+
+def _store_inbound(db: Session, item: Dict[str, Any]) -> bool:
+    msgid = str(item.get("msgid") or "").strip()
+    if not msgid:
+        return False
+    if db.get(WeComKfInbound, msgid) is not None:
+        return False
+    msgtype = str(item.get("msgtype") or "")
+    content = ""
+    if msgtype == "text":
+        content = str((item.get("text") or {}).get("content") or "")
+    elif msgtype == "event":
+        content = str((item.get("event") or {}).get("event_type") or "")
+    db.add(
+        WeComKfInbound(
+            msgid=msgid,
+            open_kfid=str(item.get("open_kfid") or ""),
+            external_userid=str(item.get("external_userid") or ""),
+            msgtype=msgtype,
+            origin=int(item.get("origin") or ORIGIN_CUSTOMER),
+            content=content,
+            raw=item,
+            send_time=int(item.get("send_time") or 0) or None,
+            status="pending",
+            created_at=now_cn(),
+        )
+    )
+    return True
+
+
+# ---------------------------------------------------------------- 处理队列
+def process_pending(
+    db: Session, client: WeComKfClient, limit: int = 20, model: Optional[ChatModel] = None
+) -> Dict[str, int]:
+    """按入队顺序处理待办；同一进程内串行，避免同一客户两条消息并发回复。"""
+    stats = {"done": 0, "skipped": 0, "failed": 0}
+    rows: List[WeComKfInbound] = []
+    if not _process_lock.acquire(blocking=False):
+        return stats
+    try:
+        rows = (
+            db.query(WeComKfInbound)
+            .filter(WeComKfInbound.status == "pending")
+            .order_by(WeComKfInbound.created_at, WeComKfInbound.msgid)
+            .limit(limit)
+            .all()
+        )
+        for row in rows:
+            outcome = _handle_row(db, client, row, model)
+            stats[outcome] = stats.get(outcome, 0) + 1
+    finally:
+        _process_lock.release()
+    if rows:
+        logger.info(
+            "[kf] 队列处理 done=%d skipped=%d failed=%d",
+            stats["done"],
+            stats["skipped"],
+            stats["failed"],
+        )
+    return stats
+
+
+def _mark(db: Session, row: WeComKfInbound, status: str, error: str = "") -> str:
+    row.status = status
+    row.error = error[:255]
+    row.processed_at = now_cn()
+    db.commit()
+    return status
+
+
+def _handle_row(
+    db: Session, client: WeComKfClient, row: WeComKfInbound, model: Optional[ChatModel]
+) -> str:
+    when = now_cn()
+    conv_id = conversation_id(row.open_kfid, row.external_userid)
+    row.conversation_id = conv_id
+    conv = _ensure_conversation(db, conv_id, row.open_kfid, row.external_userid, when)
+
+    if row.origin != ORIGIN_CUSTOMER:
+        # 接待人员/系统回执：只留队列记录，不回复也不入会话内容
+        return _mark(db, row, "skipped", "not_customer")
+
+    if row.msgtype == "event":
+        return _handle_event(db, client, row, conv, when)
+
+    if conv.status == "handoff":
+        _store_message(db, conv_id, "inbound", row.content, f"{CHANNEL}:{row.msgid}", when)
+        db.commit()
+        return _mark(db, row, "skipped", "handoff")
+
+    if row.msgtype != "text":
+        _store_message(db, conv_id, "inbound", f"[{row.msgtype}]", f"{CHANNEL}:{row.msgid}", when)
+        _handoff(db, conv, row, reason=f"kf_{row.msgtype}")
+        _safe_send(client, row, NON_TEXT_REPLY)
+        _safe_trans_to_human(client, row)
+        return _mark(db, row, "done")
+    return _handle_text(db, client, row, conv, model)
+
+
+def _handle_event(
+    db: Session, client: WeComKfClient, row: WeComKfInbound, conv: Conversation, when: datetime
+) -> str:
+    if row.content != "enter_session":
+        return _mark(db, row, "skipped", f"event:{row.content}")
+    if conv.status == "handoff":
+        # 人工接管中：不插话，也不把状态改回来
+        return _mark(db, row, "skipped", "handoff")
+    greeting = GREETING_LIVE if get_settings().ai_mode == "live" else GREETING_DEMO
+    _safe_send(client, row, greeting)
+    return _mark(db, row, "done")
+
+
+def _handle_text(
+    db: Session,
+    client: WeComKfClient,
+    row: WeComKfInbound,
+    conv: Conversation,
+    model: Optional[ChatModel],
+) -> str:
+    model = model or get_chat_model()
+    try:
+        result = answer_question(
+            db,
+            question=row.content,
+            conversation_id=conv.id,
+            campaign_id=conv.campaign_id,
+            client_ip=_pseudo_ip(row.external_userid),
+            model=model,
+            channel=CHANNEL,
+            channel_user_id=row.external_userid,
+        )
+    except RateLimited:
+        _safe_send(client, row, RATE_LIMIT_REPLY)
+        return _mark(db, row, "done", "rate_limited")
+    except InvalidPayload as exc:
+        _safe_send(client, row, exc.message)
+        return _mark(db, row, "done", "invalid_payload")
+
+    if not _safe_send(client, row, result.reply):
+        # 回复没发出去：会话与 trace 已落库，本条标记失败等人工核对，避免重复计费式重发
+        return _mark(db, row, "failed", "send_failed")
+
+    if result.handoff:
+        _handoff(db, conv, row, reason=result.blocked_reason or result.guard_stage)
+        # answer_question 只负责落 human_tasks；这里补"让客服号看见"的动作
+        _safe_trans_to_human(client, row)
+    return _mark(db, row, "done")
+
+
+def _handoff(db: Session, conv: Conversation, row: WeComKfInbound, reason: str) -> None:
+    """非文本/媒体消息进人工队列：answer_question 没跑，这里补一条任务。
+
+    文本消息的 `human_tasks` 已由 answer_question 落库，不重复写；
+    两种路径都只在这里记一条告警日志，便于按 conv 追溯。
+    """
+    if row.msgtype != "text":
+        now = now_cn()
+        db.add(
+            HumanTask(
+                id=new_id("task"),
+                conversation_id=conv.id,
+                trace_id="",
+                reason=reason[:64],
+                question_redacted=f"[{row.msgtype}]",
+                status="pending",
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        conv.status = "handoff"
+        if conv.handoff_at is None:
+            conv.handoff_at = now
+        db.commit()
+    logger.warning("[kf] 转人工 conv=%s reason=%s msgtype=%s", conv.id, reason[:64], row.msgtype)
+
+
+def _safe_send(client: WeComKfClient, row: WeComKfInbound, text: str) -> bool:
+    try:
+        client.send_text(row.external_userid, row.open_kfid, text)
+        return True
+    except WeComKfError as exc:
+        logger.warning("[kf] 回复发送失败 msgid=%s err=%s", row.msgid, str(exc)[:80])
+        return False
+
+
+def _safe_trans_to_human(client: WeComKfClient, row: WeComKfInbound) -> None:
+    """转入人工：优先指定接待人（state=1），否则进待接入池（state=3）。失败只告警。"""
+    settings = get_settings()
+    servicer = (settings.wecom_kf_handoff_servicer or "").strip()
+    state = 1 if servicer else 3
+    try:
+        client.trans_service_state(row.external_userid, row.open_kfid, state, servicer)
+    except WeComKfError as exc:
+        logger.warning("[kf] 转人工状态变更失败 msgid=%s err=%s", row.msgid, str(exc)[:80])

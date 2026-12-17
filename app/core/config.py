@@ -54,6 +54,11 @@ class Settings(BaseSettings):
     wecom_token: str = Field("", alias="WECOM_TOKEN")
     wecom_aes_key: str = Field("", alias="WECOM_AES_KEY")
     wecom_kf_secret: str = Field("", alias="WECOM_KF_SECRET")
+    # 微信客服：默认客服账号（回调里也会带 open_kfid，这里只作主动发送的兜底）
+    wecom_kf_open_kfid: str = Field("", alias="WECOM_KF_OPEN_KFID")
+    # 转人工时指定的接待人员 userid；留空则转入"待接入池"排队，由工作台分派
+    wecom_kf_handoff_servicer: str = Field("", alias="WECOM_KF_HANDOFF_SERVICER")
+    wecom_kf_api_base: str = Field("https://qyapi.weixin.qq.com", alias="WECOM_KF_API_BASE")
 
     # 注意：本系统不持有手机号哈希密钥（PHONE_HASH_KEY）。
     # 哈希由 promo 用它的 INTERNAL_PHONE_HASH_KEY 计算并随响应回传，本地只存返回值。
@@ -117,6 +122,16 @@ class Settings(BaseSettings):
     @property
     def wecom_configured(self) -> bool:
         return bool(self.wecom_token and self.wecom_aes_key and self.wecom_mode != "none")
+
+    @property
+    def wecom_kf_ready(self) -> bool:
+        """微信客服真正可用 = 回调凭据齐 + corpId + 客服 Secret 齐 + 模式为 kf。"""
+        return bool(
+            self.wecom_configured
+            and self.wecom_mode == "kf"
+            and self.wecom_corp_id
+            and self.wecom_kf_secret
+        )
 
 
 @lru_cache

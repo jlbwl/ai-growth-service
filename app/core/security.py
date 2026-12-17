@@ -1,10 +1,10 @@
-"""安全相关小工具：留资参数签名、企微回调签名校验。"""
+"""安全相关小工具：留资参数签名。"""
 
 from __future__ import annotations
 
 import hashlib
 import hmac
-from typing import Iterable, List, Optional
+from typing import Iterable, Optional
 
 
 def sign_lead_params(key: str, channel: str, campaign_id: str) -> str:
@@ -21,18 +21,6 @@ def verify_lead_params(key: str, channel: str, campaign_id: str, signature: str)
         # 未配置签名 key 时不强制校验（本地开发），生产必须配置
         return not key
     return hmac.compare_digest(expected, signature)
-
-
-def verify_wecom_signature(token: str, timestamp: str, nonce: str, echostr: str) -> bool:
-    """企微回调 URL 校验：sha1(sort(token, timestamp, nonce)) == echostr。
-
-    这是"明文模式"的校验；AES 解密（安全模式）在取得 AES_KEY 后再补。
-    """
-    if not token:
-        return False
-    items: List[str] = sorted([token, timestamp, nonce])
-    digest = hashlib.sha1("".join(items).encode("utf-8")).hexdigest()  # noqa: S324 企微规范固定 sha1
-    return hmac.compare_digest(digest, echostr or "")
 
 
 def constant_time_eq(a: str, b: str) -> bool:

@@ -18,6 +18,9 @@ dependencies = [
   "httpx==0.29.0",
   "Jinja2==3.1.6",
   "python-multipart==0.0.34",
+  # 微信客服回调是 AES-256-CBC + PKCS#7；这条路径决定"谁能往系统里灌消息"，
+  # 不手写分组密码。纯 wheel，无编译步骤。
+  "cryptography==48.0.0",
 ]
 
 [project.optional-dependencies]
