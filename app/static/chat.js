@@ -6,6 +6,7 @@
   if (!root) return;
 
   var endpoint = root.getAttribute('data-endpoint') || '/api/chat/messages';
+  var streamEndpoint = root.getAttribute('data-stream-endpoint') || '/api/chat/messages/stream';
   var campaignId = root.getAttribute('data-campaign') || '';
   var greeting = root.getAttribute('data-greeting') || '';
   var storageKey = 'growth_chat_conv:' + (campaignId || 'default');
@@ -169,12 +170,104 @@
     addBubble(text, 'user');
     input.value = '';
     setPending(true);
-    addBubble('正在查询…', 'bot');
-    var placeholder = log.lastChild;
+    var bot = addBubble('正在查询…', 'bot');
+    bot.setAttribute('data-placeholder', '1');
+    var sawDelta = false;
+    var completed = false;
 
-    fetch(endpoint, {
+    function clearPlaceholder() {
+      if (!sawDelta) {
+        bot.textContent = '';
+        sawDelta = true;
+        bot.removeAttribute('data-placeholder');
+      }
+    }
+
+    function legacyHandle(status, body) {
+      var data = (body && body.data) || {};
+      completed = true;
+      if (status === 429) {
+        var wait = data.retryAfter ? data.retryAfter + ' 秒后再试' : '请稍后再试';
+        bot.textContent = '提问太频繁，' + wait + '。';
+        return;
+      }
+      if (!body || body.code !== 0) {
+        bot.textContent = '系统繁忙，请稍后再试，也可以在下方表单留下手机号。';
+        return;
+      }
+      saveConversationId(data.conversationId);
+      bot.textContent = data.reply || '这个问题我暂时没有可靠依据回答。';
+      bot.removeAttribute('data-placeholder');
+      scrollToBottom();
+      if (data.handoff) addHandoff();
+    }
+
+    function onSseEvent(name, data) {
+      if (name === 'delta' && data.text) {
+        clearPlaceholder();
+        bot.textContent += data.text;
+        scrollToBottom();
+        return;
+      }
+      if (name === 'replace') {
+        clearPlaceholder();
+        bot.textContent = data.text || '';
+        scrollToBottom();
+        return;
+      }
+      if (name === 'error') {
+        completed = true;
+        if (data.code === 6429) {
+          var wait = data.retryAfter ? data.retryAfter + ' 秒后再试' : '请稍后再试';
+          bot.textContent = '提问太频繁，' + wait + '。';
+        } else {
+          bot.textContent = '系统繁忙，请稍后再试，也可以在下方表单留下手机号。';
+        }
+        return;
+      }
+      if (name === 'done') {
+        completed = true;
+        saveConversationId(data.conversationId);
+        // done 里的 reply 是后端校验后的最终答案：以此为准做最后一次校正
+        bot.textContent = data.reply || bot.textContent || '这个问题我暂时没有可靠依据回答。';
+        bot.removeAttribute('data-placeholder');
+        scrollToBottom();
+        if (data.handoff) addHandoff();
+      }
+    }
+
+    function consumeSse(resp) {
+      var reader = resp.body.getReader();
+      var decoder = new TextDecoder('utf-8');
+      var buffer = '';
+      function pump() {
+        return reader.read().then(function (result) {
+          if (result.done) return;
+          buffer += decoder.decode(result.value, { stream: true });
+          var index;
+          while ((index = buffer.indexOf('\n\n')) >= 0) {
+            var block = buffer.slice(0, index);
+            buffer = buffer.slice(index + 2);
+            var eventName = 'message';
+            var dataLines = [];
+            block.split('\n').forEach(function (line) {
+              if (line.indexOf('event:') === 0) eventName = line.slice(6).trim();
+              else if (line.indexOf('data:') === 0) dataLines.push(line.slice(5).trim());
+            });
+            if (!dataLines.length) return;
+            var data;
+            try { data = JSON.parse(dataLines.join('\n')); } catch (e) { return; }
+            onSseEvent(eventName, data);
+          }
+          return pump();
+        });
+      }
+      return pump();
+    }
+
+    fetch(streamEndpoint, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'Accept': 'text/event-stream' },
       body: JSON.stringify({
         conversationId: readConversationId(),
         campaignId: campaignId,
@@ -183,26 +276,21 @@
       })
     })
       .then(function (resp) {
-        return resp.json().then(function (body) { return { status: resp.status, body: body }; });
-      })
-      .then(function (res) {
-        var data = (res.body && res.body.data) || {};
-        if (res.status === 429) {
-          var wait = data.retryAfter ? data.retryAfter + ' 秒后再试' : '请稍后再试';
-          placeholder.textContent = '提问太频繁，' + wait + '。';
-          return;
+        var type = (resp.headers.get('content-type') || '').toLowerCase();
+        if (!resp.ok || type.indexOf('text/event-stream') < 0) {
+          // 老版本服务或反代不支持流式：回退到一次性 JSON 接口，行为与旧版一致
+          return resp.json().then(function (body) { legacyHandle(resp.status, body); });
         }
-        if (!res.body || res.body.code !== 0) {
-          placeholder.textContent = '系统繁忙，请稍后再试，也可以在下方表单留下手机号。';
-          return;
-        }
-        saveConversationId(data.conversationId);
-        placeholder.textContent = data.reply || '这个问题我暂时没有可靠依据回答。';
-        scrollToBottom();
-        if (data.handoff) addHandoff();
+        return consumeSse(resp);
       })
       .catch(function () {
-        placeholder.textContent = '网络异常，请稍后再试，也可以在下方表单留下手机号。';
+        if (completed) return;
+        completed = true;
+        if (!sawDelta) {
+          bot.textContent = '网络异常，请稍后再试，也可以在下方表单留下手机号。';
+        } else {
+          bot.textContent += '\n（网络中断，回答可能不完整）';
+        }
       })
       .then(function () {
         setPending(false);

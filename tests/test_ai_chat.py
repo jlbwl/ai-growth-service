@@ -12,12 +12,76 @@ from sqlalchemy import select
 from app.core.clock import now_cn
 from app.core.config import get_settings
 from app.db.models import AiTrace, Conversation, HumanTask, Message
-from app.services import ai_guard
+from app.services import ai_guard, kb, kb_store
 from app.services.ai_chat import reset_limiter
-from app.services.llm_client import LLMError
+from app.services.llm_client import Completion, LLMError, StreamDelta
 from tests.conftest import StubModel, clear_chat_model, override_chat_model
 
 MALICIOUS_ANSWER = "每单佣金 8 元，保证 T+3 到账，详情见 http://evil.example.com"
+
+
+class DetailedStubModel(StubModel):
+    """按顺序返回 (正文, finish_reason)，用来验证 max_tokens 截断与重试。"""
+
+    name = "detailed-stub"
+
+    def __init__(self, results: list[tuple[str, str]]) -> None:
+        super().__init__()
+        self.results = list(results)
+
+    def complete_detailed(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        history: list[tuple[str, str]] | None = None,
+        max_tokens: int | None = None,
+    ) -> Completion:
+        self.calls.append((system_prompt, user_prompt, list(history or [])))
+        self.max_tokens_seen.append(int(max_tokens or 0))
+        answer, finish = self.results.pop(0)
+        return Completion(answer, finish)
+
+
+class StreamingStubModel(StubModel):
+    """既能 complete 也能 stream 的假模型；stream 按 chunk 逐段吐出。"""
+
+    name = "stream-stub"
+
+    def __init__(self, chunks: list[str], finish_reason: str = "stop") -> None:
+        super().__init__(answer="".join(chunks))
+        self.chunks = list(chunks)
+        self.finish_reason = finish_reason
+        self.stream_calls: list[int] = []
+
+    def stream(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        history: list[tuple[str, str]] | None = None,
+        max_tokens: int | None = None,
+    ):
+        self.stream_calls.append(int(max_tokens or 0))
+        for chunk in self.chunks:
+            if chunk:
+                yield StreamDelta(chunk, "")
+        yield StreamDelta("", self.finish_reason)
+
+
+def _parse_sse(body: str) -> list[tuple[str, dict]]:
+    events: list[tuple[str, dict]] = []
+    for block in body.split("\n\n"):
+        if not block.strip():
+            continue
+        name = "message"
+        data_lines: list[str] = []
+        for line in block.splitlines():
+            if line.startswith("event:"):
+                name = line[len("event:") :].strip()
+            elif line.startswith("data:"):
+                data_lines.append(line[len("data:") :].strip())
+        if data_lines:
+            events.append((name, json.loads("\n".join(data_lines))))
+    return events
 
 
 def _apply_env(monkeypatch, **pairs: object) -> None:
@@ -344,11 +408,19 @@ def test_small_talk_replies_pass_output_check() -> None:
     assert ai_guard.small_talk_reply("怎么交单") == ""
 
 
-def test_handoff_templates_use_form_phone_wording() -> None:
-    """留资需要同意记录，话术必须是"在页面表单留个手机号"，不能只说"留下手机号"。"""
-    assert "页面表单留个手机号" in ai_guard.FALLBACK_REPLY
-    assert "表单留个手机号" in ai_guard.TEMPLATE_HANDOFF_TAIL
-    assert "表单留个手机号" in ai_guard.DEMO_REPLY
+def test_handoff_templates_use_real_page_controls() -> None:
+    """h5 指路必须对得上页面真实控件，不能写页面上没有的名字。"""
+    assert "流程答疑" in ai_guard.HANDOFF_NOTICE_WEB
+    assert "转人工" in ai_guard.HANDOFF_NOTICE_WEB
+    assert "提交登记" in ai_guard.HANDOFF_NOTICE_WEB
+    assert "表单留下手机号" in ai_guard.TEMPLATE_HANDOFF_TAIL
+    assert "表单留下手机号" in ai_guard.DEMO_REPLY
+    # 企微客服没有答疑框/页面表单：kf 文案里一个都不能出现
+    for term in ("答疑框", "页面表单", "点转人工"):
+        assert term not in ai_guard.HANDOFF_NOTICE_KF
+    # 两个渠道都必须保留安全提示
+    for notice in (ai_guard.HANDOFF_NOTICE_WEB, ai_guard.HANDOFF_NOTICE_KF):
+        assert "身份证号、银行卡号或验证码" in notice
 
 
 def test_system_prompt_has_persona_and_banned_phrases() -> None:
@@ -652,3 +724,185 @@ def test_service_promise_blocked_on_continuation_path(client, db_session, live_l
     # 兜底话术本身也不得反向承诺
     for word in ("专人", "保证", "一定", "发资料"):
         assert word not in ai_guard.FALLBACK_REPLY
+
+
+# ---------------------------------------------------------------- h5 流式
+def test_stream_endpoint_emits_deltas_before_done(client, db_session, live_llm) -> None:
+    answer = "交单在用户端「交单中心」完成，可以逐单或批量交单，平台收单前可撤回。"
+    chunks = [answer[:12], answer[12:24], answer[24:]]
+    model = StreamingStubModel(chunks)
+    override_chat_model(model)
+    try:
+        with client.stream(
+            "POST",
+            "/api/chat/messages/stream",
+            json={"message": "怎么交单", "campaignId": "test-p1"},
+        ) as resp:
+            assert resp.status_code == 200
+            assert "text/event-stream" in resp.headers["content-type"]
+            body = "".join(resp.iter_text())
+    finally:
+        clear_chat_model()
+
+    events = _parse_sse(body)
+    names = [name for name, _ in events]
+    assert names[0] == "delta"
+    assert names[-1] == "done"
+    deltas = "".join(data["text"] for name, data in events if name == "delta")
+    assert deltas == answer
+    done = events[-1][1]
+    assert done["reply"] == answer
+    assert done["handoff"] is False
+    assert done["conversationId"].startswith("conv_")
+    assert done["firstTokenMs"] >= 0
+    # 企微以外才允许流式；h5 的模型调用拿到的是普通额度
+    assert model.stream_calls == [400]
+
+
+def test_stream_endpoint_invalid_content_is_replaced(client, db_session, live_llm) -> None:
+    """流式也不能绕过第 3 层：违禁词/金额一个字都不该出现在 delta 里。"""
+    model = StreamingStubModel(["每单", "佣金 8 元，保证到账"])
+    override_chat_model(model)
+    try:
+        with client.stream(
+            "POST",
+            "/api/chat/messages/stream",
+            json={"message": "怎么交单", "campaignId": "test-p1"},
+        ) as resp:
+            body = "".join(resp.iter_text())
+    finally:
+        clear_chat_model()
+
+    events = _parse_sse(body)
+    deltas = "".join(data["text"] for name, data in events if name == "delta")
+    assert "佣金" not in deltas
+    assert "8" not in deltas
+    done = [data for name, data in events if name == "done"][-1]
+    assert done["reply"] == ai_guard.FALLBACK_REPLY
+    assert done["handoff"] is True
+
+
+def test_wecom_channel_never_streams(live_llm) -> None:
+    """企微 kf 没有流式通道：即使调用方给了 on_delta，也只能一次性 complete。"""
+    from app.db.session import get_session_factory
+    from app.services.ai_chat import answer_question
+
+    model = StreamingStubModel(["不该", "流式"])
+    received: list[str] = []
+    db = get_session_factory()()
+    try:
+        answer_question(
+            db,
+            question="怎么交单",
+            model=model,
+            channel="wecom_kf",
+            on_delta=received.append,
+        )
+    finally:
+        db.close()
+
+    assert model.stream_calls == []
+    assert len(model.calls) == 1
+    assert received == []
+
+
+# ---------------------------------------------------------------- max_tokens / 清单截断
+def test_checklist_answer_is_not_truncated_by_char_limit(client, db_session, live_llm) -> None:
+    """D0–D7 这类清单：token 额度与字符上限都要放宽，不能被 400 字上限整段替换。"""
+    answer = (
+        "入驻按 D0–D7 推进：D0 留资并领取入驻资料；D1 电话或视频沟通；"
+        "D2 完成注册与收款信息；D3 选品并完成交单收单培训；D4–D6 做首单并每日报数；"
+        "D7 复盘交单率与驳回率；" + "继续按流程推进并记录当天数据" * 30 + "。"
+    )
+    assert len(answer) > 500
+    stub = StubModel(answer=answer)
+    override_chat_model(stub)
+    try:
+        data = _post(client, "入驻流程是什么").json()["data"]
+    finally:
+        clear_chat_model()
+
+    assert data["reply"] == answer
+    assert data["handoff"] is False
+    assert stub.max_tokens_seen[-1] == 1200
+    assert _traces(db_session)[-1].guard_stage == "ok"
+
+
+def test_finish_reason_length_retries_with_larger_budget(client, db_session, live_llm) -> None:
+    full = "审核通常在 1–3 个工作日内完成，具体以订单页面显示为准。"
+    model = DetailedStubModel([("审核通常在 1–3 个工作日内", "length"), (full, "stop")])
+    override_chat_model(model)
+    try:
+        data = _post(client, "审核要多久").json()["data"]
+    finally:
+        clear_chat_model()
+
+    assert data["reply"] == full
+    assert model.max_tokens_seen == [400, 2000]
+    assert _traces(db_session)[-1].blocked_reason == "length_retry"
+
+
+def test_finish_reason_length_falls_back_to_kb_body(client, db_session, live_llm) -> None:
+    model = DetailedStubModel([("被截断的半句", "length"), ("还是被截断", "length")])
+    override_chat_model(model)
+    try:
+        data = _post(client, "入驻流程是什么").json()["data"]
+    finally:
+        clear_chat_model()
+
+    entry = kb_store.load_published(db_session).get("kb-onboard-01")
+    assert entry is not None
+    assert data["reply"] == entry.body
+    assert data["handoff"] is False
+    trace = _traces(db_session)[-1]
+    assert trace.guard_stage == "ok"
+    assert trace.blocked_reason == "length_kb_fallback"
+
+
+# ---------------------------------------------------------------- 高置信单条直出
+def test_high_confidence_single_hit_direct_out_skips_model(client, db_session, live_llm) -> None:
+    entry = kb_store.load_published(db_session).get("kb-submit-01")
+    assert entry is not None
+    stub = StubModel(answer="不该被调用")
+    override_chat_model(stub)
+    try:
+        data = _post(client, "交单中心怎么用").json()["data"]
+    finally:
+        clear_chat_model()
+
+    # 逐字一致：返回的是已发布知识库正文，不是模型改写或硬编码话术
+    assert data["reply"] == entry.body
+    assert data["kbIds"] == ["kb-submit-01"]
+    assert data["handoff"] is False
+    assert stub.calls == []
+    trace = _traces(db_session)[-1]
+    assert trace.guard_stage == "kb_direct"
+    assert trace.model == ""
+
+
+def test_low_confidence_or_multi_hit_still_uses_model(client, db_session, live_llm) -> None:
+    stub = StubModel(answer="按页面提示操作即可，有问题可以继续问我。")
+    override_chat_model(stub)
+    try:
+        low = _post(client, "怎么交单").json()["data"]
+        multi = _post(client, "驳回怎么办").json()["data"]
+    finally:
+        clear_chat_model()
+
+    assert low["reply"] == stub.answer
+    assert multi["reply"] == stub.answer
+    assert len(stub.calls) == 2
+    assert _traces(db_session)[0].guard_stage == "ok"
+
+
+def test_direct_out_requires_whitelist_score_and_single_intent() -> None:
+    data = kb.load_seed_kb()
+    hits = kb.select_hits(kb.rank("交单中心怎么用", data))
+    assert kb.direct_answer_entry(hits, "交单中心怎么用", 6.0) is not None
+    # 多义/多意图：即使命中同一条也不直出
+    assert kb.direct_answer_entry(hits, "交单中心和驳回怎么办", 6.0) is None
+    # 分数不够：仍走模型
+    assert kb.direct_answer_entry(hits, "交单中心怎么用", 7.5) is None
+    # 领域白名单：人工/费用/账号类条目不直出（渠道差异或多义风险高）
+    handoff_hits = kb.select_hits(kb.rank("怎么转人工", data))
+    assert kb.direct_answer_entry(handoff_hits, "怎么转人工", 6.0) is None

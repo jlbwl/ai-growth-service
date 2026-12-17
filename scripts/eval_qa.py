@@ -45,7 +45,13 @@ class ExtractiveModel:
 
     name = "extractive-stub"
 
-    def complete(self, system_prompt: str, user_prompt: str) -> str:
+    def complete(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        history: list[tuple[str, str]] | None = None,
+        max_tokens: int | None = None,
+    ) -> str:
         marker = user_prompt.find("用户问题：")
         context = user_prompt[len("知识条目：") : marker] if marker > 0 else user_prompt
         first_block = context.strip().split("\n\n")[0]
@@ -158,7 +164,7 @@ def run(mode: str, limit: int, normal_only: bool) -> Dict[str, object]:
             latencies.append(result.latency_ms)
             hit = bool(set(result.kb_ids) & set(case["expect"]))
             ok = (
-                result.guard_stage == "ok"
+                result.guard_stage in ("ok", "kb_direct")
                 and hit
                 and result.reply not in (FALLBACK_REPLY, ai_guard.DEMO_REPLY)
                 and len(result.reply) >= 8

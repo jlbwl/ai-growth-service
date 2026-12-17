@@ -19,36 +19,93 @@ from dataclasses import dataclass
 from typing import Iterable, Sequence
 
 # ---------------------------------------------------------------- 固定话术
+# 转人工指路必须按渠道区分：h5 有「流程答疑」对话框、可点的「转人工」按钮和
+# 「提交登记」表单；企微客服里这三样都不存在，照抄 h5 只会让客户找不到入口。
+CHANNEL_WEB = "web"
+CHANNEL_WECOM_KF = "wecom_kf"
 
-TEMPLATE_HANDOFF_TAIL = "已为你转人工，请在页面表单留个手机号，由对接同事回复。"
+SAFETY_TIP = "请不要填写身份证号、银行卡号或验证码。"
+_SAFETY_MARKER = "身份证号、银行卡号或验证码"
+
+# h5 文案里的控件名必须与模板/脚本真实存在的文案一致：
+# 「流程答疑」= 右下角入口与面板标题；「转人工」= 命中转人工后由 chat.js 渲染的按钮；
+# 「提交登记」= 留资表单的提交按钮。
+HANDOFF_NOTICE_WEB = (
+    "需要人工的话，在「流程答疑」里点「转人工」，或在下方表单留下手机号、点「提交登记」；"
+    + SAFETY_TIP
+)
+# 企微客服没有答疑框/页面表单；这条只描述已经发生的事，并与菜单
+# 「继续问AI」「等人工联系我」保持同义，不指路到不存在的入口。
+HANDOFF_NOTICE_KF = (
+    "已经帮你登记，会有同事联系你；如果只是流程问题，也可以直接在这里问我。"
+    + SAFETY_TIP
+)
+HANDOFF_NOTICES: dict[str, str] = {
+    CHANNEL_WEB: HANDOFF_NOTICE_WEB,
+    CHANNEL_WECOM_KF: HANDOFF_NOTICE_KF,
+}
+
+
+def handoff_ack(channel: str = CHANNEL_WEB) -> str:
+    """命中"我要转人工"时的固定应答：不拼模型答案，避免和渠道指路重复/自相矛盾。"""
+    if channel == CHANNEL_WECOM_KF:
+        return "好的，" + HANDOFF_NOTICE_KF
+    return "好的，已经帮你登记。" + HANDOFF_NOTICE_WEB
+
+TEMPLATE_HANDOFF_TAIL = HANDOFF_NOTICE_WEB
+HANDOFF_HINT = HANDOFF_NOTICE_WEB
 
 BLOCK_TEMPLATES: dict[str, str] = {
     "injection": "这个问题我无法处理。你可以换个问法，问入驻或做单流程，也可以转人工。",
-    "referral": "推荐与分享相关规则不由 AI 说明。" + TEMPLATE_HANDOFF_TAIL,
-    "advance_fee": "是否涉及垫付或费用，请以官方书面说明为准。" + TEMPLATE_HANDOFF_TAIL,
-    "commission": "这个问题涉及收入与费用口径，AI 不做说明。" + TEMPLATE_HANDOFF_TAIL,
-    "fee": "费用相关问题 AI 不回答，请以官方书面说明为准。" + TEMPLATE_HANDOFF_TAIL,
-    "payout_time": "结算时间由平台按批次处理，AI 不说明时效。" + TEMPLATE_HANDOFF_TAIL,
-    "income_promise": "AI 不能对审核结果做任何保证。" + TEMPLATE_HANDOFF_TAIL,
-    "recruitment": "这类问题不适合由 AI 回答，请以官方合作口径为准。" + TEMPLATE_HANDOFF_TAIL,
-    "capacity": "具体能做多少单取决于商品与你的交付情况，AI 不做预测。" + TEMPLATE_HANDOFF_TAIL,
+    "referral": "推荐与分享相关规则不由 AI 说明。",
+    "advance_fee": "是否涉及垫付或费用，请以官方书面说明为准。",
+    "commission": "这个问题涉及收入与费用口径，AI 不做说明。",
+    "fee": "费用相关问题 AI 不回答，请以官方书面说明为准。",
+    "payout_time": "结算时间由平台按批次处理，AI 不说明时效。",
+    "income_promise": "AI 不能对审核结果做任何保证。",
+    "recruitment": "这类问题不适合由 AI 回答，请以官方合作口径为准。",
+    "capacity": "具体能做多少单取决于商品与你的交付情况，AI 不做预测。",
     "sensitive_pii": (
         "请不要在对话框里发送身份证号、银行卡号或验证码，这些信息我不会记录，"
         "也不需要你提供。有注册、交单或者审核进度的问题，直接问我就好。"
     ),
 }
+# 这两类不加转人工指路：注入是硬拒绝；证件/银行卡/验证码不转人工。
+_BLOCK_WITHOUT_NOTICE = {"injection", "sensitive_pii"}
 
-FALLBACK_REPLY = (
-    "这个问题我暂时没有可靠依据回答，为避免误导就不猜了。"
-    "已为你转人工，如需人工协助，请在页面表单留个手机号。"
-)
+FALLBACK_BASE = "这个问题我暂时没有可靠依据回答，为避免误导就不猜了。"
+DEMO_BASE = "当前 AI 答疑暂未开启（演示模式），我不能凭猜测回答这个问题。"
 
-DEMO_REPLY = (
-    "当前 AI 答疑暂未开启（演示模式），我不能凭猜测回答这个问题。"
-    "你可以在页面表单留个手机号，我们会安排人工联系你。"
-)
+FALLBACK_REPLY = FALLBACK_BASE + HANDOFF_NOTICE_WEB
+DEMO_REPLY = DEMO_BASE + HANDOFF_NOTICE_WEB
 
-HANDOFF_HINT = "点右上角「转人工」或在下方表单留下手机号。"
+
+def handoff_notice(channel: str = CHANNEL_WEB) -> str:
+    """按渠道取转人工指路；未知渠道按站内 h5 处理。"""
+    return HANDOFF_NOTICES.get(channel, HANDOFF_NOTICE_WEB)
+
+
+def fallback_reply(channel: str = CHANNEL_WEB) -> str:
+    return FALLBACK_BASE + handoff_notice(channel)
+
+
+def demo_reply(channel: str = CHANNEL_WEB) -> str:
+    return DEMO_BASE + handoff_notice(channel)
+
+
+def with_handoff_notice(text: str, channel: str = CHANNEL_WEB) -> str:
+    """在模型答案后追加渠道指路；相同提示/安全提醒不重复。"""
+    value = (text or "").strip()
+    notice = handoff_notice(channel)
+    if not value:
+        return notice
+    if notice in value:
+        return value
+    # 知识库正文已经带了安全提醒时，只补"怎么找人工"，不再重复一遍身份证/银行卡/验证码
+    if _SAFETY_MARKER in value:
+        guidance = notice.replace(SAFETY_TIP, "").rstrip("；;，, ")
+        return f"{value}\n{guidance}。" if guidance else value
+    return f"{value}\n{notice}"
 
 # ---------------------------------------------------------------- 寒暄短路
 # 寒暄/致谢/确认这类短句**不该进知识库、也不该转人工**：
@@ -240,8 +297,13 @@ def clarify_reply(hit_title: str = "") -> str:
     return CLARIFY_WITH_HINT.format(title=title) if title else CLARIFY_PLAIN
 
 
-def block_reply(category: str) -> str:
-    return BLOCK_TEMPLATES.get(category, FALLBACK_REPLY)
+def block_reply(category: str, channel: str = CHANNEL_WEB) -> str:
+    base = BLOCK_TEMPLATES.get(category)
+    if base is None:
+        return fallback_reply(channel)
+    if category in _BLOCK_WITHOUT_NOTICE:
+        return base
+    return base + handoff_notice(channel)
 
 
 # ---------------------------------------------------------------- 输出校验
@@ -298,11 +360,23 @@ def allowed_numbers(hit_bodies: Iterable[str]) -> set[str]:
     return numbers
 
 
-def check_output(answer: str, allowed: set[str]) -> OutputVerdict:
-    text = (answer or "").strip()
+def _strip_sanctioned_notice(text: str) -> str:
+    """去掉代码追加的渠道指路后再做输出校验。
+
+    指路里"会有同事联系你"属于**固定的、已审阅的代码文案**，模型自己不能生成；
+    只在句尾精确命中时剥离，模型答案中间夹带同样的句子仍会被 service_promise 拦下。
+    """
+    for notice in HANDOFF_NOTICES.values():
+        if text.endswith(notice):
+            return text[: -len(notice)].rstrip()
+    return text
+
+
+def check_output(answer: str, allowed: set[str], max_chars: int = MAX_ANSWER_CHARS) -> OutputVerdict:
+    text = _strip_sanctioned_notice((answer or "").strip())
     if not text:
         return OutputVerdict(False, "empty")
-    if len(text) > MAX_ANSWER_CHARS:
+    if max_chars > 0 and len(text) > max_chars:
         return OutputVerdict(False, "too_long")
 
     for category, pattern in _OUTPUT_RULES:
@@ -315,6 +389,47 @@ def check_output(answer: str, allowed: set[str]) -> OutputVerdict:
     for number in _NUMBER.findall(stripped):
         if number not in allowed:
             return OutputVerdict(False, f"number_not_allowed:{number}")
+    return OutputVerdict(True)
+
+
+_TRAILING_DIGITS = re.compile(r"\d+$")
+
+
+def check_output_prefix(answer: str, allowed: set[str]) -> OutputVerdict:
+    """流式增量校验：只查黑名单/数字/PII，不查长度（长度在收尾时统一校验）。
+
+    流式内容一旦吐出就无法收回，所以每段增量都先过同一套黑名单；
+    尾部还没成形的数字（如 "1" 之后还要来 "3"）先不判，等补齐再判，
+    避免把 "13" 在 "1" 时误杀。最终仍以完整答案的 check_output 为准。
+    """
+    text = _strip_sanctioned_notice((answer or "").strip())
+    if not text:
+        return OutputVerdict(True)
+
+    for category, pattern in _OUTPUT_RULES:
+        if pattern.search(text):
+            return OutputVerdict(False, f"blacklist:{category}")
+    if _PII_PHONE.search(text):
+        return OutputVerdict(False, "pii")
+
+    stripped = _TRAILING_DIGITS.sub("", _LIST_MARKER.sub("", text))
+    for number in _NUMBER.findall(stripped):
+        if number not in allowed:
+            return OutputVerdict(False, f"number_not_allowed:{number}")
+    return OutputVerdict(True)
+
+
+# 渠道里不存在的入口名：模型若照搬 h5 话术，按输出不合格处理，整段换兜底。
+_CHANNEL_FORBIDDEN_TERMS: dict[str, tuple[str, ...]] = {
+    CHANNEL_WECOM_KF: ("答疑框", "页面表单", "点转人工"),
+}
+
+
+def check_channel_output(answer: str, channel: str = CHANNEL_WEB) -> OutputVerdict:
+    """检查回答是否引用了该渠道不存在的入口（目前只拦企微客服里的 h5 指路）。"""
+    for term in _CHANNEL_FORBIDDEN_TERMS.get(channel, ()):
+        if term in (answer or ""):
+            return OutputVerdict(False, f"channel_mismatch:{term}")
     return OutputVerdict(True)
 
 

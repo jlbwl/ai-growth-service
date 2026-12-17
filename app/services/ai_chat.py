@@ -21,7 +21,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Any, List, Optional
+from typing import Any, Callable, List, Optional
 
 from sqlalchemy.orm import Session
 
@@ -38,7 +38,9 @@ from app.services.llm_client import (
     REFERRAL_TO_ONBOARDING,
     REFERRAL_TO_SERVICE,
     ChatModel,
+    Completion,
     LLMError,
+    StreamingChatModel,
     build_user_prompt,
     kf_persona,
     resolve_system_prompt,
@@ -65,6 +67,8 @@ QUICK_QUESTIONS = (
 
 GREETING_LIVE = "你好，我是入驻流程答疑助手。可以问我注册、交单、收单、驳回、材料、审核进度这些流程问题。"
 GREETING_DEMO = "AI 答疑暂未开启，暂时无法回答流程问题；你可以在页面表单留个手机号，我们会安排人工联系你。"
+# 企微客服没有页面表单：演示模式只说明现状并转人工，不指路到 h5 入口。
+GREETING_DEMO_KF = "AI 答疑暂未开启，暂时无法回答流程问题；你可以直接在这里留言，我们会安排人工联系你。"
 
 # 转人工意图：命中即视为需要人工介入（仍用知识库文案回复，但同时落 human_tasks 并转企微人工）
 # 只收"明确要人"的词，避免"退款流程是什么"这类流程问答被误判——那几个词只在无召回时自然兜底。
@@ -145,6 +149,7 @@ class ChatResult:
     guard_stage: str = "ok"
     blocked_reason: str = ""
     latency_ms: int = 0
+    first_token_ms: int = 0
     top_score: float = 0.0
 
 
@@ -300,6 +305,83 @@ def recent_no_match_count(db: Session, conv_id: str) -> int:
     return count
 
 
+# 流式输出先压住最后一小段再显示：黑名单词可能跨 token 边界（"保"+"证"），
+# 留住 8 个字等下一段补齐后再判，避免把违禁词的一半先吐到页面上。
+STREAM_HOLDBACK_CHARS = 8
+
+
+def _complete_detailed(
+    model: ChatModel,
+    system_prompt: str,
+    user_prompt: str,
+    history: List[tuple[str, str]],
+    max_tokens: int,
+) -> Completion:
+    """优先取带 finish_reason 的补全；只实现 complete 的模型按无截断信息处理。"""
+    detailed = getattr(model, "complete_detailed", None)
+    if callable(detailed):
+        return detailed(system_prompt, user_prompt, history, max_tokens)  # type: ignore[no-any-return]
+    return Completion(model.complete(system_prompt, user_prompt, history, max_tokens), "")
+
+
+def _stream_answer(
+    model: StreamingChatModel,
+    *,
+    system_prompt: str,
+    user_prompt: str,
+    history: List[tuple[str, str]],
+    max_tokens: int,
+    allowed: set[str],
+    emit: Callable[[str], None],
+) -> tuple[str, str, str]:
+    """边流边校验：返回 (完整原文, finish_reason, 违规原因)。
+
+    违规原因非空表示中途已经命中黑名单/数字白名单，本次回答必须整段替换；
+    已经吐出的前缀无法收回，因此调用方仍以最终完整答案的校验结果为准。
+    """
+    raw = ""
+    emitted = 0
+    finish_reason = ""
+    violation = ""
+    for delta in model.stream(system_prompt, user_prompt, history, max_tokens):
+        if delta.text:
+            raw += delta.text
+            verdict = ai_guard.check_output_prefix(raw, allowed)
+            if not verdict.ok:
+                violation = verdict.reason
+                break
+            safe_len = max(0, len(raw) - STREAM_HOLDBACK_CHARS)
+            if safe_len > emitted:
+                emit(raw[emitted:safe_len])
+                emitted = safe_len
+        if delta.finish_reason:
+            finish_reason = delta.finish_reason
+    if not violation and emitted < len(raw):
+        emit(raw[emitted:])
+    return raw, finish_reason, violation
+
+
+def _recover_truncated(
+    model: ChatModel,
+    *,
+    system_prompt: str,
+    user_prompt: str,
+    history: List[tuple[str, str]],
+    retry_tokens: int,
+    fallback_body: str,
+) -> tuple[str, str]:
+    """回答被 max_tokens 截断：先重试一次更大额度，仍截断则回退知识库原文。"""
+    try:
+        retry = _complete_detailed(model, system_prompt, user_prompt, history, retry_tokens)
+    except LLMError:
+        retry = None
+    if retry is not None and retry.finish_reason != "length":
+        return retry.text, "length_retry"
+    if fallback_body:
+        return fallback_body.strip(), "length_kb_fallback"
+    return "", "length_unrecovered"
+
+
 def answer_question(
     db: Session,
     *,
@@ -312,6 +394,7 @@ def answer_question(
     channel: str = CHANNEL,
     channel_user_id: str = "",
     open_kfid: str = "",
+    on_delta: Optional[Callable[[str], None]] = None,
 ) -> ChatResult:
     text = (question or "").strip()
     if not text:
@@ -354,6 +437,16 @@ def answer_question(
     kb_ids: List[str] = []
     top_score = 0.0
     model_name = ""
+    first_token_ms = 0
+
+    def emit_delta(chunk: str) -> None:
+        """h5 流式增量；企微 kf 没有流式通道，一律忽略。"""
+        nonlocal first_token_ms
+        if not on_delta or not chunk or channel != CHANNEL:
+            return
+        if first_token_ms == 0:
+            first_token_ms = int((time.monotonic() - started) * 1000)
+        on_delta(chunk)
 
     # ---- 第 1 层：输入规则 ----
     # 身份验证放在输入拦截之前：手机号/验证码是流程输入，不能被敏感信息规则误拦；
@@ -393,7 +486,7 @@ def answer_question(
     elif verdict.blocked:
         stage = "input_blocked"
         reason = verdict.reason
-        reply = ai_guard.block_reply(verdict.category)
+        reply = ai_guard.block_reply(verdict.category, channel)
         # 证件/银行卡/验证码不需要人工介入，硬拦即可，不落 human_tasks
         handoff = verdict.category != "sensitive_pii"
     elif soft_reply:
@@ -405,7 +498,7 @@ def answer_question(
         else:
             stage = "output_invalid"
             reason = checked.reason
-            reply = ai_guard.FALLBACK_REPLY
+            reply = ai_guard.fallback_reply(channel)
             handoff = True
     elif ai_guard.is_close_request(text):
         # ---- 客户明确要结束：回确认话术，清空上下文（不检索、不调模型、不转人工） ----
@@ -433,7 +526,7 @@ def answer_question(
             # ---- 演示模式：不调模型、不拼知识库正文 ----
             stage = "demo"
             reason = "llm_disabled"
-            reply = ai_guard.DEMO_REPLY
+            reply = ai_guard.demo_reply(channel)
             handoff = True
         elif not continuation and not hits:
             # ---- 第 2 层：两级兜底 ----
@@ -449,45 +542,109 @@ def answer_question(
             else:
                 stage = "no_recall" if not ranked else "low_confidence"
                 reason = stage
-                reply = ai_guard.FALLBACK_REPLY
+                reply = ai_guard.fallback_reply(channel)
                 handoff = True
         else:
             entries = [(hit.entry.id, hit.entry.title, hit.entry.body) for hit in hits]
             allowed = ai_guard.allowed_numbers(
                 [f"{hit.entry.title}{hit.entry.body}" for hit in hits]
             )
-            user_prompt = build_user_prompt(text, entries)
-            if not entries:
-                # 没有知识条目兜着，就必须收紧：只允许结合历史做口语化回应，
-                # 不许讲具体流程、不许出现数字（数字白名单为空，输出校验会整段拦截）。
-                user_prompt = (
-                    "（本轮没有检索到知识条目：用户可能只是在回应上一轮对话。"
-                    "请结合历史简短回应，不要讲具体流程细节，不要出现任何数字。"
-                    "严禁承诺专人联系、发送资料、代办流程、保证审核通过或下款，"
-                    "也不要描述我们这边会做什么。）\n\n" + user_prompt
+            # 流程/清单类（如 D0–D7）放宽 token 与答案长度上限，避免清单被截在半句
+            checklist = any(kb.is_checklist_entry(hit.entry) for hit in hits)
+            max_tokens = settings.llm_max_tokens_list if checklist else settings.llm_max_tokens
+            max_chars = (
+                settings.ai_max_answer_chars_list if checklist else settings.ai_max_answer_chars
+            )
+
+            # ---- 高置信单条知识库直出：返回已发布正文，跳过模型 ----
+            # 直出不是硬编码话术：正文来自当前已发布快照；仍要过输出校验，
+            # 校验不过就退回模型路径，绝不因为"想快"绕开第 3 层防线。
+            direct = kb.direct_answer_entry(hits, text, settings.ai_kb_direct_min_score)
+            if direct is not None:
+                direct_allowed = ai_guard.allowed_numbers([f"{direct.title}{direct.body}"])
+                checked_direct = ai_guard.check_output(
+                    direct.body, direct_allowed, max_chars=max(max_chars, len(direct.body) + 1)
                 )
-            # 只有真正发起模型调用才记录模型名：拦截/兜底的行 model 为空，便于统计"实际调用量"
-            model_name = getattr(model, "name", "") or settings.llm_model
-            # 人设按渠道 + open_kfid 选择：h5 单一人设，微信客服按客服账号分流
-            system_prompt = resolve_system_prompt(channel, open_kfid)
-            try:
-                raw_answer = model.complete(system_prompt, user_prompt, history)
-            except LLMError as exc:
-                stage = "llm_error"
-                reason = str(exc)[:64]
-                reply = ai_guard.FALLBACK_REPLY
-                handoff = True
-            else:
-                # ---- 第 3 层：输出后置校验 ----
-                checked = ai_guard.check_output(raw_answer, allowed)
-                if checked.ok:
-                    reply = raw_answer.strip()
-                    stage = "ok"
+                channel_direct = ai_guard.check_channel_output(direct.body, channel)
+                if checked_direct.ok and channel_direct.ok:
+                    stage = "kb_direct"
+                    reply = direct.body.strip()
+                    kb_ids = [direct.id]
                 else:
-                    stage = "output_invalid"
-                    reason = checked.reason
-                    reply = ai_guard.FALLBACK_REPLY
+                    direct = None
+
+            if direct is None:
+                user_prompt = build_user_prompt(text, entries)
+                if not entries:
+                    # 没有知识条目兜着，就必须收紧：只允许结合历史做口语化回应，
+                    # 不许讲具体流程、不许出现数字（数字白名单为空，输出校验会整段拦截）。
+                    user_prompt = (
+                        "（本轮没有检索到知识条目：用户可能只是在回应上一轮对话。"
+                        "请结合历史简短回应，不要讲具体流程细节，不要出现任何数字。"
+                        "严禁承诺专人联系、发送资料、代办流程、保证审核通过或下款，"
+                        "也不要描述我们这边会做什么。）\n\n" + user_prompt
+                    )
+                # 只有真正发起模型调用才记录模型名：拦截/兜底的行 model 为空，便于统计"实际调用量"
+                model_name = getattr(model, "name", "") or settings.llm_model
+                # 人设按渠道 + open_kfid 选择：h5 单一人设，微信客服按客服账号分流
+                system_prompt = resolve_system_prompt(channel, open_kfid)
+                violation = ""
+                finish_reason = ""
+                try:
+                    if (
+                        on_delta is not None
+                        and channel == CHANNEL
+                        and isinstance(model, StreamingChatModel)
+                    ):
+                        raw_answer, finish_reason, violation = _stream_answer(
+                            model,
+                            system_prompt=system_prompt,
+                            user_prompt=user_prompt,
+                            history=history,
+                            max_tokens=max_tokens,
+                            allowed=allowed,
+                            emit=emit_delta,
+                        )
+                    else:
+                        completion = _complete_detailed(
+                            model, system_prompt, user_prompt, history, max_tokens
+                        )
+                        raw_answer, finish_reason = completion.text, completion.finish_reason
+                except LLMError as exc:
+                    stage = "llm_error"
+                    reason = str(exc)[:64]
+                    reply = ai_guard.fallback_reply(channel)
                     handoff = True
+                else:
+                    if finish_reason == "length":
+                        # 截断补救：重试一次更大额度；仍截断就回退知识库原文整段。
+                        fallback_body = hits[0].entry.body if hits else ""
+                        raw_answer, reason = _recover_truncated(
+                            model,
+                            system_prompt=system_prompt,
+                            user_prompt=user_prompt,
+                            history=history,
+                            retry_tokens=settings.llm_max_tokens_retry,
+                            fallback_body=fallback_body,
+                        )
+                        violation = ""
+                    # ---- 第 3 层：输出后置校验 ----
+                    if violation:
+                        stage = "output_invalid"
+                        reason = violation
+                        reply = ai_guard.fallback_reply(channel)
+                        handoff = True
+                    else:
+                        checked = ai_guard.check_output(raw_answer, allowed, max_chars=max_chars)
+                        channel_checked = ai_guard.check_channel_output(raw_answer, channel)
+                        if checked.ok and channel_checked.ok:
+                            reply = raw_answer.strip()
+                            stage = "ok"
+                        else:
+                            stage = "output_invalid"
+                            reason = checked.reason if not checked.ok else channel_checked.reason
+                            reply = ai_guard.fallback_reply(channel)
+                            handoff = True
 
     latency_ms = int((time.monotonic() - started) * 1000)
 
@@ -497,6 +654,21 @@ def answer_question(
         if matched:
             handoff = True
             reason = f"handoff_keyword:{matched}"
+
+    # 模型答案已经过了输出校验；这里补渠道指路。固定话术本身已含指路，
+    # 只有模型/直出答案需要追加，避免重复。
+    # 企微客服直接换成固定应答：模型容易顺着"转人工"编出"会有对接同事联系您"，
+    # 再拼一句渠道指路就重复了，也让对外口径不可控。
+    if handoff and stage in ("ok", "kb_direct") and reason.startswith("handoff_keyword:"):
+        if channel == ai_guard.CHANNEL_WECOM_KF:
+            reply = ai_guard.handoff_ack(channel)
+        else:
+            reply = ai_guard.with_handoff_notice(reply, channel)
+
+    # 固定话术/直出/兜底没有增量：把最终回复作为一整段交给流式端。
+    # 前端始终以 done 事件里的 reply 为准，因此这里只影响"什么时候看到字"。
+    if on_delta is not None and channel == CHANNEL and first_token_ms == 0:
+        emit_delta(reply)
 
     # ---- 第 4 层：落库（会话/消息/trace/人工任务）----
     conv = _touch_conversation(
@@ -575,5 +747,6 @@ def answer_question(
         guard_stage=stage,
         blocked_reason=reason,
         latency_ms=latency_ms,
+        first_token_ms=first_token_ms,
         top_score=top_score,
     )

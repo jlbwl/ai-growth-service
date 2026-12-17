@@ -95,3 +95,25 @@ def test_output_check_rejects_links_and_phone_numbers() -> None:
 
 def test_output_check_rejects_overlong_answer() -> None:
     assert not ai_guard.check_output("交单" * 300, allowed=set()).ok
+
+
+def test_channel_output_rejects_h5_only_entries_in_wecom_kf() -> None:
+    bad = "在答疑框点「转人工」，或在页面表单留下手机号。"
+    assert not ai_guard.check_channel_output(bad, ai_guard.CHANNEL_WECOM_KF).ok
+    assert ai_guard.check_channel_output(bad, ai_guard.CHANNEL_WEB).ok
+    assert ai_guard.check_channel_output(ai_guard.HANDOFF_NOTICE_KF, ai_guard.CHANNEL_WECOM_KF).ok
+
+
+def test_sanctioned_handoff_notice_still_passes_output_check() -> None:
+    """代码追加的渠道指路是已审阅文案，不应把整段答案带成 output_invalid。"""
+    for channel in (ai_guard.CHANNEL_WEB, ai_guard.CHANNEL_WECOM_KF):
+        reply = ai_guard.fallback_reply(channel)
+        assert ai_guard.check_output(reply, set()).ok
+        assert ai_guard.check_channel_output(reply, channel).ok
+
+
+def test_handoff_notice_does_not_duplicate_safety_tip() -> None:
+    text = "需要人工时，直接把问题留在这里。请不要在任何对话或表单里填写身份证号、银行卡号或验证码。"
+    merged = ai_guard.with_handoff_notice(text, ai_guard.CHANNEL_WEB)
+    assert merged.count("身份证号、银行卡号或验证码") == 1
+    assert "流程答疑" in merged and "提交登记" in merged

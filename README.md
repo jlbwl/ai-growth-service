@@ -168,21 +168,29 @@ python -m scripts.backfill_events --apply --mapping order_phone_hash.json
 「网络客服」问注册/入驻）在检索前由 `ai_chat.cross_account_referral` 直接回固定引流话术，
 不检索、不调模型、不转人工。
 
-**转人工后的出口（客户不用记暗语）**：命中转人工时，先发一条可点菜单
-（`send_msg` + `msgtype=msgmenu`：「继续问AI」/「等人工联系我」），**再** `service_state/trans`。
-顺序不能反——实测 state=2/3/4 下 `send_msg` 一律 `95018`，转完人工就再也发不出消息。
+**转人工后的出口（客户不用记暗语）**：命中转人工时，先发回复 + 一条可点菜单
+（`send_msg` + `msgtype=msgmenu`：「继续问AI」/「等人工联系我」），**先不 trans**，
+会话留在 `state=0/1` 并本地标记 `handoff_pending`；宽限
+`WECOM_KF_HANDOFF_GRACE_SECONDS`（默认 60s）后才 `service_state/trans` 进人工队列。
+必须先发菜单再 trans——实测 state=2/3/4 下 `send_msg` 一律 `95018`，trans(4) 后立刻发又报 `95013`。
 客户点选后企微按**文本消息**回传（`msgtype=text` + `text.menu_id`），所以不需要额外订阅事件：
 
 | 客户动作 | 系统行为 |
 |---|---|
-| 点「继续问AI」 | `trans(4)` 结束人工会话 + 本地交还 AI，**保留上下文**；不回话（此时必然 95018），下一句直接由 AI 回答 |
-| 点「等人工联系我」 | 本地置 `handoff_wait`，继续等人工（若首次转人工没进队列会补一次 `trans(2)`） |
+| 点「继续问AI」 | 取消待入队，在 state=0/1 **当场发一句 AI 开场白**（过输出校验），本地回到 AI 并保留上下文 |
+| 点「等人工联系我」 | 立刻 `trans(2/3)`，本地置 `handoff_wait`，继续等人工 |
+| 什么都不点、宽限到期 | 自动 `trans(2/3)` 进人工队列（代价是人工入队最多晚 60s，换来开场白必达） |
 | 什么都不点、人工也没回 | 短阈值 `WECOM_KF_UNANSWERED_RECLAIM_SECONDS`（默认 900s）到点自动结束会话交还 AI |
 | 人工已回过话 | 长阈值 `WECOM_KF_AI_RECLAIM_SECONDS`（默认 7200s），按最后一条互动算 |
 
-两条阈值都可配；`WECOM_KF_AI_RECLAIM_SECONDS <= 0` 是总开关（整体关闭）。
-落地页（h5）不走这套，仍用「重新开始」按钮。实现见 `wecom_kf_flow.reclaim_idle_handoffs`
-与 `conversation_state.reset_conversation_to_ai`。
+**按渠道的转人工指路**：h5 用「流程答疑」「转人工」「提交登记」这些页面真实控件；
+企微客服不出现答疑框/页面表单，固定说"已经帮你登记，会有同事联系你；如果只是流程问题，
+也可以直接在这里问我"。指路在代码里按渠道选（`ai_guard.HANDOFF_NOTICE_*`），知识库正文保持渠道中性。
+
+两条收回阈值都可配；`WECOM_KF_AI_RECLAIM_SECONDS <= 0` 是总开关（整体关闭）；
+`WECOM_KF_HANDOFF_GRACE_SECONDS <= 0` 表示不宽限、立即转人工。
+落地页（h5）不走这套，仍用「重新开始」按钮。实现见 `wecom_kf_flow.reclaim_idle_handoffs` /
+`promote_pending_handoffs` 与 `conversation_state.reset_conversation_to_ai`。
 
 **可追溯**：每次问答落一条 `ai_traces`（traceId、命中知识条目 id、知识库版本 `kb_version`、top_score、拦截阶段与原因、
 是否转人工、耗时、模型、模式），入站/出站消息共用 `messages.trace_id`；问题入库前手机号打码，
@@ -195,6 +203,22 @@ python -m scripts.backfill_events --apply --mapping order_phone_hash.json
 **限流**（进程内滑动窗口，单实例；换多实例需换 Redis）：会话 6/min、30/h、60/天；
 来源 IP 20/min、120/h、300/天；全站 2000 次/天总闸（模型按次计费）。阈值可用
 `AI_RL_*` / `AI_DAILY_QUERY_CAP` 覆盖，依据见 `app/services/rate_limit.py` 顶部注释。
+
+**响应延迟（h5 流式 / 直出）**
+
+- 落地页走 `POST /api/chat/messages/stream`（SSE）：后端用 DashScope OpenAI 兼容端点
+  `stream=true`，按增量推送；前端 `chat.js` 逐段渲染，首字一到就显示。`done` 事件里的
+  `reply` 是**校验后的最终答案**，前端以它做最后校正，流式不会绕开第 3 层输出校验。
+- **企微客服没有流式通道**：`send_msg` 只能一次性发整段，`/api/chat/messages` 行为不变，
+  `answer_question` 收到 `on_delta` 也会忽略（有测试钉住）。
+- `LLM_MAX_TOKENS`（默认 400）限制普通回复；命中流程/清单类知识条目（如 D0–D7）时用
+  `LLM_MAX_TOKENS_LIST`（1200）并放宽 `AI_MAX_ANSWER_CHARS_LIST`，避免清单被截在半句。
+  `finish_reason=length` 时先按 `LLM_MAX_TOKENS_RETRY` 重试一次，仍截断则回退到该条知识库
+  正文整段（不再让用户看到半截答案）。
+- **高置信单条直出**：检索只命中一条、匹配分 ≥ `AI_KB_DIRECT_MIN_SCORE`（默认 6.0）、
+  领域在直出白名单且问题无多义信号时，直接返回**已发布知识库正文**并跳过模型；
+  正文仍过输出校验，校验不过就退回模型。执行记录 `trace.guard_stage=kb_direct`、
+  `model` 为空，便于统计"省掉了多少次模型调用"。
 
 **评测**
 

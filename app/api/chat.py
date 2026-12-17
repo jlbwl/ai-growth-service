@@ -8,20 +8,28 @@
 
 from __future__ import annotations
 
+import json
+import queue
 import re
+import threading
+import time
+from typing import Iterator, Optional
 
 from fastapi import APIRouter, Depends, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy.orm import Session
 
 from app.api.wecom import get_kf_client
-from app.core.errors import FeatureDisabledError, RateLimited, envelope
+from app.core.errors import AppError, FeatureDisabledError, RateLimited, envelope
 from app.core.internal_auth import require_internal_auth
+from app.core.logging import get_logger
 from app.db.models import Conversation
-from app.db.session import get_db
+from app.db.session import get_db, get_session_factory
 from app.services.ai_chat import answer_question, ip_hash, new_id
 from app.services.conversation_state import reset_conversation_to_ai
 from app.services.llm_client import ChatModel, get_chat_model
+
+logger = get_logger(__name__)
 
 router = APIRouter(tags=["ai-chat"])
 
@@ -86,6 +94,96 @@ def post_message(
             },
         )
     )
+
+
+_SSE_HEADERS = {
+    "Cache-Control": "no-cache",
+    "Connection": "keep-alive",
+    # Nginx 默认会缓冲响应；这个头让它对 SSE 直通，否则前端要等整段结束才收到。
+    "X-Accel-Buffering": "no",
+}
+
+
+def _sse(event: str, data: dict) -> bytes:
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n".encode()
+
+
+@router.post("/api/chat/messages/stream")
+def post_message_stream(
+    request: Request,
+    payload: dict,
+    model: ChatModel = Depends(get_chat_model),
+) -> StreamingResponse:
+    """h5 专用 SSE 版本：首字一到就推给前端；企微客服仍走上面的 JSON 接口一次性发送。
+
+    编排、四层防线、落库与限流全部复用 `answer_question`，这里只换传输层：
+    - 用独立线程跑同步编排，事件通过队列交给 StreamingResponse；
+    - `done` 事件里的 reply 是**校验后的最终答案**，前端以它为准做最后校正。
+    """
+    question = str(payload.get("message") or "")
+    conversation_id = str(payload.get("conversationId") or "")
+    campaign_id = str(payload.get("campaignId") or "")
+    visitor = visitor_id(payload)
+    ip = client_ip(request)
+    started = time.monotonic()
+
+    def worker(events: queue.Queue[Optional[tuple[str, dict]]]) -> None:
+        db = get_session_factory()()
+        try:
+            result = answer_question(
+                db,
+                question=question,
+                conversation_id=conversation_id,
+                campaign_id=campaign_id,
+                client_ip=ip,
+                model=model,
+                channel_user_id=visitor,
+                on_delta=lambda text: events.put(("delta", {"text": text})),
+            )
+            events.put(
+                (
+                    "done",
+                    {
+                        "conversationId": result.conversation_id,
+                        "traceId": result.trace_id,
+                        "reply": result.reply,
+                        "kbIds": result.kb_ids,
+                        "handoff": result.handoff,
+                        "mode": result.mode,
+                        "kbVersion": result.kb_version,
+                        "latencyMs": result.latency_ms,
+                        "firstTokenMs": result.first_token_ms or result.latency_ms,
+                        "serverMs": int((time.monotonic() - started) * 1000),
+                    },
+                )
+            )
+        except RateLimited as exc:
+            events.put(
+                (
+                    "error",
+                    {"code": 6429, "message": exc.message, "retryAfter": exc.retry_after},
+                )
+            )
+        except AppError as exc:
+            events.put(("error", {"code": exc.code, "message": exc.message, "data": exc.data}))
+        except Exception:  # noqa: BLE001 - 流式连接已经 200，只能以 error 事件告知
+            logger.exception("[ai] stream worker failed")
+            events.put(("error", {"code": 6500, "message": "服务器内部错误"}))
+        finally:
+            db.close()
+            events.put(None)
+
+    def event_stream() -> Iterator[bytes]:
+        events: queue.Queue[Optional[tuple[str, dict]]] = queue.Queue()
+        threading.Thread(target=worker, args=(events,), daemon=True).start()
+        while True:
+            item = events.get()
+            if item is None:
+                break
+            event, data = item
+            yield _sse(event, data)
+
+    return StreamingResponse(event_stream(), media_type="text/event-stream", headers=_SSE_HEADERS)
 
 
 def _close_local(db: Session, conv: Conversation, reason: str) -> None:

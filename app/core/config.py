@@ -75,6 +75,10 @@ class Settings(BaseSettings):
     wecom_kf_unanswered_reclaim_seconds: int = Field(
         900, alias="WECOM_KF_UNANSWERED_RECLAIM_SECONDS"
     )
+    # 转人工宽限：先把话术+菜单发出去、会话留在 state=0/1，超过该秒数仍未选才 trans 进人工队列。
+    # 这样客户点「继续问AI」时还能在 state=1 下立刻收到开场白（trans 后 send_msg 会 95018/95013）。
+    # <=0 表示不宽限，按旧行为立即转人工。
+    wecom_kf_handoff_grace_seconds: int = Field(60, alias="WECOM_KF_HANDOFF_GRACE_SECONDS")
     # 答疑上下文的时间窗口（秒）：超过该时长没有互动就视为新会话，不再带旧历史；<=0 关闭
     chat_context_ttl_seconds: int = Field(1800, alias="CHAT_CONTEXT_TTL_SECONDS")
     wecom_kf_api_base: str = Field("https://qyapi.weixin.qq.com", alias="WECOM_KF_API_BASE")
@@ -98,6 +102,16 @@ class Settings(BaseSettings):
     llm_timeout_ms: int = Field(20000, alias="LLM_TIMEOUT_MS")
     llm_max_retries: int = Field(2, alias="LLM_MAX_RETRIES")
     llm_enabled: bool = Field(False, alias="LLM_ENABLED")
+    # 单次回复的 token 上限：普通问答收紧，流程/清单类放宽，
+    # 截断后重试一次给更大额度；仍截断则回退知识库原文（见 ai_chat）。
+    llm_max_tokens: int = Field(400, alias="LLM_MAX_TOKENS")
+    llm_max_tokens_list: int = Field(1200, alias="LLM_MAX_TOKENS_LIST")
+    llm_max_tokens_retry: int = Field(2000, alias="LLM_MAX_TOKENS_RETRY")
+    # 输出校验的字符上限：普通回复 400 字；清单类放宽，避免 D0–D7 被整段替换。
+    ai_max_answer_chars: int = Field(400, alias="AI_MAX_ANSWER_CHARS")
+    ai_max_answer_chars_list: int = Field(2000, alias="AI_MAX_ANSWER_CHARS_LIST")
+    # 高置信单条知识库直出的最低匹配分（低于它仍走模型）
+    ai_kb_direct_min_score: float = Field(6.0, alias="AI_KB_DIRECT_MIN_SCORE")
 
     # 限流阈值：会话维度收紧（单人问答节奏），IP 维度放宽（办公室/4G 出口常被多人共享）
     ai_rl_conv_per_min: int = Field(6, alias="AI_RL_CONV_PER_MIN")

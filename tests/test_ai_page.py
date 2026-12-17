@@ -23,9 +23,30 @@ def test_chat_static_assets_served(client) -> None:
     js = client.get("/static/chat.js")
     assert js.status_code == 200
     assert "/api/chat/messages" in js.text
+    # h5 走 SSE 逐段渲染；企微没有流式通道，仍用一次性 JSON 接口
+    assert "text/event-stream" in js.text
+    assert "/api/chat/messages/stream" in js.text
     css = client.get("/static/style.css")
     assert css.status_code == 200
     assert ".ai-chat-panel" in css.text
+
+
+def test_lead_page_points_chat_at_stream_endpoint(client) -> None:
+    html = client.get("/p/test-p1?ch=douyin").text
+    assert 'data-stream-endpoint="/api/chat/messages/stream"' in html
+
+
+def test_h5_handoff_notice_matches_real_page_controls(client) -> None:
+    """h5 指路只能使用页面上真实存在的控件名。"""
+    from app.services import ai_guard
+
+    html = client.get("/p/test-p1?ch=douyin").text
+    js = client.get("/static/chat.js").text
+    assert "流程答疑" in html  # 右下角入口/面板标题
+    assert "提交登记" in html  # 留资表单提交按钮
+    assert "转人工" in js  # 命中转人工后动态渲染的按钮
+    for control in ("流程答疑", "转人工", "提交登记"):
+        assert control in ai_guard.HANDOFF_NOTICE_WEB
 
 
 def test_viewport_meta_supports_safe_area_and_keyboard(client) -> None:

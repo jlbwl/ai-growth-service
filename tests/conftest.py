@@ -152,14 +152,17 @@ class StubModel:
         self.answer = answer
         self.error = error
         self.calls: list[tuple[str, str]] = []
+        self.max_tokens_seen: list[int] = []
 
     def complete(
         self,
         system_prompt: str,
         user_prompt: str,
         history: list[tuple[str, str]] | None = None,
+        max_tokens: int | None = None,
     ) -> str:
         self.calls.append((system_prompt, user_prompt, list(history or [])))
+        self.max_tokens_seen.append(int(max_tokens or 0))
         if self.error is not None:
             raise self.error
         return self.answer

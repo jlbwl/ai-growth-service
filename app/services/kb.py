@@ -179,6 +179,57 @@ def search(question: str, kb: KnowledgeBase | None = None, top_k: int = TOP_K) -
     return select_hits(rank(question, kb), top_k)
 
 
+# ---------------------------------------------------------------- 清单/流程类识别
+# 这类问题的答案本身就是一个多步骤清单（如 D0–D7）：max_tokens 与输出长度上限
+# 都必须放宽，否则模型会在半句被截断，或者答案过了模型却被"400 字上限"整段替换。
+_CHECKLIST_TITLE_WORDS = ("流程", "步骤", "清单", "总览")
+_CHECKLIST_NUMBERED = re.compile(r"(?<!\w)D\d(?!\d)|第[一二三四五六七八九十\d]+[步条]")
+
+
+def is_checklist_entry(entry: KbEntry) -> bool:
+    body = entry.body or ""
+    if _CHECKLIST_NUMBERED.search(body):
+        return True
+    # 没有 D0/第 N 步这类显式编号时，退一步看"分号分点 + 依次/流程标题"
+    return body.count("；") >= 3 and (
+        "依次" in body or any(word in entry.title for word in _CHECKLIST_TITLE_WORDS)
+    )
+
+
+# ---------------------------------------------------------------- 高置信单条直出
+# 白名单式判定：只有"自包含、渠道中性、已被运营发布"的领域才允许跳过模型。
+# 费用/人工/账号/AI 边界/合规解释类条目一律不直出——它们要么涉及渠道差异，
+# 要么容易被多义问题误伤，交给模型结合上下文更稳妥。
+DIRECT_ANSWER_DOMAINS = frozenset(
+    {"onboard", "register", "submit", "receive", "audit", "reject", "material", "settlement"}
+)
+# 多义/多意图信号：出现任一个就说明用户可能一次问了不止一件事，不能直出。
+_MULTI_INTENT_MARKERS = ("和", "以及", "还有", "同时", "分别", "另外", "顺便", "然后", "或者", "还是")
+
+
+def direct_answer_entry(
+    hits: Sequence[Hit], question: str, min_score: float, max_question_chars: int = 40
+) -> KbEntry | None:
+    """单条命中且匹配度很高、问题无多义信号时，返回可直出的知识条目。
+
+    直出的是**已发布知识库正文原文**（不是硬编码话术），调用方仍须跑输出校验；
+    任一条件不满足都返回 None，继续走模型。
+    """
+    if len(hits) != 1:
+        return None
+    hit = hits[0]
+    if hit.score < min_score:
+        return None
+    if not (set(hit.entry.domains) & DIRECT_ANSWER_DOMAINS):
+        return None
+    value = (question or "").strip()
+    if len(value) > max_question_chars:
+        return None
+    if any(marker in value for marker in _MULTI_INTENT_MARKERS):
+        return None
+    return hit.entry
+
+
 def retrieved_numbers(hits: Sequence[Hit]) -> set[str]:
     """命中条目里出现过的数字集合：输出后置校验的数值白名单。
 
