@@ -18,7 +18,7 @@
 **逻辑打通**（只有两条窄缝，绝不互相读库）
 
 1. 服务间接口：本系统 → promo 的 `/internal/v1/*`（HMAC-SHA256 签名，±300s 时间窗 + nonce 去重）；
-2. 事件拉取：本系统用 `seq` 游标 + `upperBound` 一致快照，主动拉 promo 的 `user.registered` / `order.first_approved`。
+2. 事件拉取：本系统用 `seq` 游标 + `upperBound` 一致快照，主动拉 promo 的 `user.registered` / `order.first_approved` / `user.deleted`。
 
 契约见 `promo-hub/docs/contracts/openapi.internal.v1.yaml`（v1.1.0）与配套说明。
 
@@ -82,8 +82,55 @@ sig    = hex(HMAC-SHA256(LEAD_PARAM_SIGNING_KEY, 签名串))[:32]
 3. 改 `.env` 的 `LEAD_PARAM_SIGN_MODE=enforce`，`systemctl restart ai-growth`；
 4. 观察 `leads` 里 `channel='unknown'` 的占比，异常则改回 `warn` 并重启（无需回滚代码）。
 
-## 站内 AI 答疑
+## 撤回/删除（合规闭环）
 
+入口在 promo 管理端「AI 获客线索」明细页的「撤回/删除」（仅 admin）。顺序固定：
+
+1. promo 调 growth `POST /internal/v1/leads/revoke`（HMAC，仅回环）；
+2. growth **先打墓碑**：`leads.consent_revoked_at` + `lead_status=revoked` 与
+   `lead_revocations`（status=marked）同事务提交；**再清 PII**：`phone_hash` /
+   `phone_tail` / `consent_ip` / `consent_user_agent` / `promo_user_id`，以及同一线索
+   会话下 `messages.phone_e164` 的待确认号码；清理完成回写 `pii_cleared_at` 与字段名；
+3. growth 成功后，promo 再清自己的 `lead_source`（号码密文/哈希/后四位/IP/UA/关联用户），
+   并写 `lead_pii_access_log`（操作人、原因、时间、IP/UA）。
+
+任一侧失败都不做"半边删除"：growth 非 404 失败时 promo 直接中止，两条数据保持原样；
+`user.deleted` 事件走同一个 growth 撤回服务（source=`user.deleted`），先标记后清理。
+审计/清理失败可重试：墓碑已生效，重试只补做未完成的清理。
+
+历史事件回填（只改 growth 本地表，可重跑）：
+
+```bash
+python -m scripts.backfill_events --dry-run   # 统计会补多少条，不落库
+python -m scripts.backfill_events --apply     # 按 inbound_events 的 seq 顺序重放
+```
+
+`pull_once` 以 `inbound_events.promo_seq` 为主键，已存在的事件不会再次 apply；
+必须用上面的脚本重放，不能靠"再拉一遍"。脚本只重放 `user.registered` /
+`order.first_approved`，不重放注销等副作用，也不动游标。
+
+**45 条历史首单事件**的 payload 没有 `userId`/`phoneHash`（产生于补关联键之前），
+单纯重放无法命中。需从 promo 只读导出一次 `orderId → phoneHash` 映射（不改 promo
+数据、不碰订单状态机），再带 `--mapping` 执行：
+
+```json
+{"order_xxx": "<64 位 phoneHash>"}
+```
+
+```bash
+python -m scripts.backfill_events --apply --mapping order_phone_hash.json
+```
+
+输出里的 `mappedByFile` / `firstApprovedApplied` / `firstApprovedLeadsBefore|After`
+就是可核对的回填条数；重复执行时 `firstApprovedApplied=0`（已填列不覆盖）。
+
+## 废弃表
+
+`outbox_events` 从未写入、也从未消费（promo 的 `event_outbox` 是另一套，由本系统拉取后
+落在 `inbound_events`）。模型与表暂时保留只为让 `Base.metadata` 与线上对齐，禁止新增读写；
+确认线上无残留写入后，随下一次迁移删除表与模型。
+
+## 站内 AI 答疑
 落地页同域对话框（`/p/{campaignId}` 右下角），只回答入驻/做单流程问题，**绝不承诺收益、
 金额、结算时效**；不确定就转人工。实现见 `app/services/ai_chat.py`（编排）、
 `ai_guard.py`（输入/输出规则）、`kb.py`（检索）、`kb_store.py` + `kb_validation.py`（落库/发布/硬校验）、
@@ -140,8 +187,8 @@ app/
   api/         health / 留资页 / 企微回调
   channels/    渠道适配器（base/h5_form/wecom_kf）+ 主动触达接口
   core/        config（pydantic-settings）/ logging（9 类脱敏）/ phone / security / errors
-  db/          models（conversations/messages/leads/outbox_events/pull_cursors）+ session
-  services/    promo client（HMAC）/ leads / events
+  db/          models（conversations/messages/leads/lead_revocations/pull_cursors）+ session
+  services/    promo client（HMAC）/ leads / events_pull / revocation / 答疑
   templates/   服务端渲染留资页（无前端构建链）
   static/
 alembic/       基线迁移

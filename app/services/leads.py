@@ -275,23 +275,4 @@ def translate_promo_error(exc: PromoError) -> AppError:
     return UpstreamUnavailable()
 
 
-def revoke_lead(session: Session, phone_hash: str, reason: str,
-                client: Optional[PromoClient] = None) -> Dict[str, Any]:
-    """撤回同意：本地清 PII 列 + 调 promo 同步撤回。"""
-    client = client or PromoClient()
-    lead = find_by_phone_hash(session, phone_hash)
-    if lead is None:
-        return {"revoked": False, "reason": "not_found"}
 
-    lead.consent_revoked_at = now_cn()
-    lead.lead_status = "revoked"
-    lead.phone_hash = None
-    lead.phone_tail = ""
-    session.commit()
-
-    try:
-        result = client.revoke_consent(phone_hash, reason, now_cn().isoformat() + "+08:00")
-    except PromoError as exc:
-        logger.warning("[leave] 撤回同步 promo 失败", {"status": exc.status_code, "code": exc.code})
-        return {"revoked": True, "promoSynced": False}
-    return {"revoked": True, "promoSynced": True, "promoResult": result}

@@ -135,7 +135,14 @@ class Lead(Base):
 
 
 class OutboxEvent(Base):
-    """待推送/待处理事件的本地队列（进程重启不丢）。"""
+    """【已废弃，仅保留表结构】待推送/待处理事件的本地队列。
+
+    .. deprecated::
+        本系统从未向该表写入、也从未消费它（与 promo 的 `event_outbox` 是两套东西，
+        后者由 growth 主动拉取，落在 `inbound_events`）。代码里保留模型只为让
+        `Base.metadata` 与线上既有表对齐；**不要新增读写**。确认线上无残留写入后，
+        随下一次迁移删除该表与模型（见 README「废弃表」）。
+    """
 
     __tablename__ = "outbox_events"
     __table_args__ = (UniqueConstraint("event_type", "aggregate_id", name="uniq_outbox_aggregate"),)
@@ -181,6 +188,34 @@ class InboundEvent(Base):
     occurred_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     payload: Mapped[Optional[Any]] = mapped_column(JSON, nullable=True)
     received_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow)
+
+
+class LeadRevocation(Base):
+    """撤回同意 / 账号注销的处置审计：先标记、后清理，两步都能单独核对。
+
+    - `marked_at` 一定有值：墓碑（`leads.consent_revoked_at` + `lead_status=revoked`）
+      与这条审计在同一事务里先提交，所以即使后续清理失败，线索也不会再被联系/匹配；
+    - `pii_cleared_at` 为空表示清理未完成（可重试），`status=cleanup_failed` 并记录
+      错误类型（不记字段值）；
+    - `cleared_fields` 只存字段名，绝不存字段值。
+    """
+
+    __tablename__ = "lead_revocations"
+    __table_args__ = {"mysql_charset": "utf8mb4", "mysql_collate": "utf8mb4_unicode_ci"}
+
+    id: Mapped[str] = mapped_column(String(48), primary_key=True)
+    lead_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    # promo_admin（管理端发起）/ user.deleted（promo 注销事件）/ internal（内部重试）
+    source: Mapped[str] = mapped_column(String(24), nullable=False, default="internal")
+    operator: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    reason: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    # marked / cleared / cleanup_failed
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="marked")
+    marked_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow)
+    pii_cleared_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    cleared_fields: Mapped[Optional[Any]] = mapped_column(JSON, nullable=True)
+    error: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow)
 
 
 class KbEntryRecord(Base):

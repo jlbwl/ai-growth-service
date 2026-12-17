@@ -9,7 +9,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import uuid
 from pathlib import Path
 from typing import Optional
@@ -21,6 +20,7 @@ from sqlalchemy.orm import Session
 
 from app.core.clock import now_cn
 from app.core.config import get_settings
+from app.core.consent import CONSENT_TEXT, CONSENT_TEXT_HASH, CONSENT_VERSION
 from app.core.errors import AppError, envelope
 from app.core.logging import get_logger
 from app.core.signing import (
@@ -40,14 +40,6 @@ router = APIRouter(tags=["lead-form"])
 
 TEMPLATES_DIR = Path(__file__).resolve().parent.parent / "templates"
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
-
-CONSENT_VERSION = "2026-12-16"
-CONSENT_TEXT = (
-    "我已阅读并同意《个人信息处理规则》，同意平台使用我填写的手机号与我联系，"
-    "并用于账号注册、业务办理与流程通知；未完成注册时可能通过电话或微信回访。"
-    "我可随时要求删除或撤回同意。"
-)
-CONSENT_TEXT_HASH = hashlib.sha256(CONSENT_TEXT.encode("utf-8")).hexdigest()
 
 CHANNELS = {"douyin", "xiaohongshu", "tieba", "wecom", "referral", "other"}
 

@@ -117,13 +117,28 @@ def test_has_more_loops_until_done(db_session) -> None:
 
 
 def test_unknown_type_skipped_but_cursor_advances(db_session) -> None:
-    client = FakeEventsClient([[_event(7, "user.deleted", {"userId": "u9"})]])
+    client = FakeEventsClient([[_event(7, "user.merged", {"userId": "u9"})]])
     report = pull_once(db_session, client)  # type: ignore[arg-type]
 
     assert report.unknown_types == 1
     assert report.stored == 1  # 原始事件仍落库，便于后续补映射
     row = db_session.get(PullCursor, CURSOR_NAME)
     assert row is not None and row.cursor == 7
+
+
+def test_user_deleted_revokes_and_clears_pii(db_session) -> None:
+    """注销事件必须被消费：墓碑 + 清 PII + 审计，而不是只打一行日志。"""
+    lead = _lead(db_session, phone_hash="d" * 64, promo_user_id="u9", consent_ip="1.2.3.4")
+    client = FakeEventsClient([[_event(8, "user.deleted", {"userId": "u9"})]])
+    report = pull_once(db_session, client)  # type: ignore[arg-type]
+
+    db_session.refresh(lead)
+    assert report.deleted == 1
+    assert report.unknown_types == 0
+    assert lead.consent_revoked_at is not None
+    assert lead.lead_status == "revoked"
+    assert lead.phone_hash is None
+    assert lead.consent_ip == ""
 
 
 def test_replay_is_idempotent(db_session) -> None:

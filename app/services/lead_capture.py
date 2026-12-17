@@ -15,7 +15,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -24,6 +23,7 @@ from typing import Optional
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
+from app.core.consent import CONSENT_BODY, CONSENT_POLICY, CONSENT_TEXT_HASH, CONSENT_VERSION
 from app.core.errors import AppError
 from app.core.logging import get_logger, mask_phone
 from app.core.phone import normalize_phone
@@ -38,22 +38,12 @@ _promo_factory = PromoClient
 
 CHANNEL_KF = "wecom_kf"
 
-# 聊天内的同意口径复用留资页：同一份《个人信息处理规则》，措辞只改"填写"为"提供"
-CONSENT_VERSION = "2026-12-17"
-CONSENT_TEXT = (
-    "我已阅读并同意《个人信息处理规则》，同意平台使用我提供的手机号与我联系，"
-    "并用于账号注册、业务办理与流程通知；未完成注册时可能通过电话或微信回访。"
-    "我可随时要求删除或撤回同意。"
-)
-CONSENT_TEXT_HASH = hashlib.sha256(CONSENT_TEXT.encode("utf-8")).hexdigest()
-
 AGREE_PATTERN = re.compile(r"^(同意|我同意|同意并继续|同意哦|同意呀)[哈啊呀哦。！!，,\s]*$")
 DECLINE_PATTERN = re.compile(r"^(不同意|拒绝|不用了|不需要|取消|别联系我)[哈啊呀哦。！!，,\s]*$")
 
 CONSENT_PROMPT = (
-    "看到你留下的号码（尾号 {tail}），方便我们联系并帮你完成账号注册吗？"
-    "回复「同意」即表示你同意《个人信息处理规则》：平台可用该号码与你联系，"
-    "并用于账号注册、业务办理与流程通知，你可随时要求删除或撤回同意。"
+    f"看到你留下的号码（尾号 {{tail}}），方便我们联系并帮你完成账号注册吗？"
+    f"回复「同意」即表示你同意{CONSENT_POLICY}：{CONSENT_BODY}"
 )
 REGISTERED_REPLY = "已登记啦，稍后会有同事联系你哈。"
 DUPLICATE_REPLY = "这个号码已经登记过了哈，同事会尽快联系你。"

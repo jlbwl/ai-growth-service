@@ -24,12 +24,13 @@ from app.core.clock import now_cn
 from app.core.logging import get_logger
 from app.db.models import InboundEvent, Lead, PullCursor
 from app.services.promo_client import PromoClient, PromoError
+from app.services.revocation import SOURCE_USER_DELETED, revoke_lead
 
 logger = get_logger(__name__)
 
 CURSOR_NAME = "promo_events"
-# 只对这两类做线索回填；其余类型只落 inbound_events，游标照推进
-KNOWN_TYPES = {"user.registered", "order.first_approved"}
+# 三类都要处理：注册回填、首单回填、注销（撤回并清 PII）；其余类型只落 inbound_events
+KNOWN_TYPES = {"user.registered", "order.first_approved", "user.deleted"}
 
 
 @dataclass
@@ -41,6 +42,7 @@ class PullReport:
     unknown_types: int = 0
     registered: int = 0
     first_approved: int = 0
+    deleted: int = 0
     unmatched: int = 0
     cursor_before: int = 0
     cursor_after: int = 0
@@ -56,6 +58,7 @@ class PullReport:
             "unknownTypes": self.unknown_types,
             "registered": self.registered,
             "firstApproved": self.first_approved,
+            "deleted": self.deleted,
             "unmatched": self.unmatched,
             "cursorBefore": self.cursor_before,
             "cursorAfter": self.cursor_after,
@@ -130,7 +133,8 @@ def _match_leads(session: Session, payload: Dict[str, Any]) -> list[Lead]:
     return []
 
 
-def _apply_event(session: Session, event: Dict[str, Any], report: PullReport) -> None:
+def apply_event(session: Session, event: Dict[str, Any], report: PullReport) -> None:
+    """把一条事件应用到本地线索；未知类型只计数，不影响游标推进。"""
     etype = str(event.get("type") or "")
     if etype not in KNOWN_TYPES:
         report.unknown_types += 1
@@ -141,6 +145,9 @@ def _apply_event(session: Session, event: Dict[str, Any], report: PullReport) ->
         return
 
     occurred = parse_cn_datetime(str(event.get("occurredAt") or "")) or now_cn()
+    # 会话是 autoflush=False：同一页里"先注册、后首单"两条事件必须显式 flush，
+    # 否则后一条按 promo_user_id 查库时看不到前一条刚补上的 userId（会继续 unmatched）。
+    session.flush()
     leads = _match_leads(session, payload)
     if not leads:
         report.unmatched += 1
@@ -161,6 +168,17 @@ def _apply_event(session: Session, event: Dict[str, Any], report: PullReport) ->
             if lead.first_approved_at is None:
                 lead.first_approved_at = at
                 report.first_approved += 1
+        elif etype == "user.deleted":
+            # 注销 = 撤回同意：墓碑 + 清 PII + 审计（与管理端撤回走同一条服务）
+            if lead.consent_revoked_at is None:
+                revoke_lead(
+                    session,
+                    lead,
+                    source=SOURCE_USER_DELETED,
+                    operator="promo-events",
+                    reason="promo 用户已注销",
+                )
+                report.deleted += 1
 
 
 def pull_once(
@@ -196,7 +214,7 @@ def pull_once(
                 continue
             if _store_event(session, event):
                 report.stored += 1
-                _apply_event(session, event, report)
+                apply_event(session, event, report)
             else:
                 report.duplicates += 1
 
