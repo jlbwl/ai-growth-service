@@ -189,10 +189,10 @@ def _text_item(msgid: str, content: str, open_kfid: str = OPEN_KFID) -> dict:
     }
 
 
-def _enter_session_item(msgid: str, with_ids: bool = True) -> dict:
+def _enter_session_item(msgid: str, with_ids: bool = True, open_kfid: str = OPEN_KFID) -> dict:
     event = {"event_type": "enter_session"}
     if with_ids:
-        event["open_kfid"] = OPEN_KFID
+        event["open_kfid"] = open_kfid
         event["external_userid"] = EXTERNAL
     # 文档：事件消息顶层不返回 open_kfid / external_userid，origin 固定为 4
     return {"msgid": msgid, "send_time": 1700000000, "origin": 4, "msgtype": "event", "event": event}
@@ -362,9 +362,7 @@ def test_callback_stores_messages_and_replies_with_ai(
 
 def test_handoff_writes_task_and_transfers_to_human(client, kf_settings, kf_stub) -> None:
     # 测试环境 LLM_ENABLED=false → 演示模式必定 handoff，正好覆盖转人工路径
-    resp = _post_event(
-        client, kf_stub, [_text_item("kf-msg-2", "怎么交单"), _text_item("kf-msg-3", "还有别的吗")]
-    )
+    resp = _post_event(client, kf_stub, [_text_item("kf-msg-2", "怎么交单")])
     assert resp.status_code == 200
 
     session = get_session_factory()()
@@ -377,15 +375,14 @@ def test_handoff_writes_task_and_transfers_to_human(client, kf_settings, kf_stub
         statuses = {
             row.msgid: row.status for row in session.query(wecom_models.WeComKfInbound).all()
         }
-        # 宽限期内不插话：第二条消息只记账，等客户点菜单或到期入队
-        assert statuses == {"kf-msg-2": "done", "kf-msg-3": "skipped"}
+        assert statuses == {"kf-msg-2": "done"}
     finally:
         session.close()
 
-    # 宽限期内还没有 trans；菜单已经先发出去（否则转完人工就发不出了）
+    # 宽限期内还没有 trans；提示 + 菜单已经先发出去（否则转完人工就发不出了）
     assert kf_stub.trans == []
-    assert list(kf_stub.events) == ["text", "menu"]
-    assert len(kf_stub.sent) == 1
+    assert list(kf_stub.events) == ["text", "text", "menu"]
+    assert len(kf_stub.sent) == 2
 
 
 def test_non_text_message_goes_to_human_without_ai(client, kf_settings, kf_stub) -> None:
@@ -399,8 +396,8 @@ def test_non_text_message_goes_to_human_without_ai(client, kf_settings, kf_stub)
     finally:
         session.close()
 
-    assert kf_stub.sent == [(EXTERNAL, OPEN_KFID, wecom_kf_flow.NON_TEXT_REPLY)]
-    # 宽限期内先不 trans，避免转完人工后连"等人工联系我"的点击都发不出回复
+    assert kf_stub.sent[0] == (EXTERNAL, OPEN_KFID, wecom_kf_flow.NON_TEXT_REPLY)
+    # 宽限期内先不 trans，避免转完人工后连「取消转人工」的点击都发不出确认
     assert kf_stub.trans == []
 
 
@@ -765,22 +762,29 @@ def test_send_menu_payload_matches_msgmenu_contract() -> None:
     menu = payload["msgmenu"]
     assert menu["head_content"] == "头" and menu["tail_content"] == "尾"
     assert menu["list"] == [
-        {"type": "click", "click": {"id": "continue_ai", "content": "继续问AI"}},
-        {"type": "click", "click": {"id": "wait_human", "content": "等人工联系我"}},
+        {"type": "click", "click": {"id": "cancel_handoff", "content": "取消转人工"}},
     ]
 
 
-def test_handoff_sends_menu_and_defers_transfer(client, kf_settings, kf_stub) -> None:
-    """顺序必须是 文本 → 菜单 →（宽限后）trans；先 trans 就发不出菜单了（95018）。"""
+def test_handoff_sends_prompt_and_cancel_menu_then_defers_transfer(
+    client, kf_settings, kf_stub
+) -> None:
+    """顺序必须是 回复 → 转人工提示 → 菜单 →（宽限后）trans；先 trans 就发不出菜单了（95018）。"""
     _post_event(client, kf_stub, [_text_item("kf-menu-1", "怎么交单")])
 
-    assert kf_stub.events == ["text", "menu"]
+    assert kf_stub.events == ["text", "text", "menu"]
     assert len(kf_stub.menus) == 1
     external_userid, open_kfid, head, items, tail = kf_stub.menus[0]
     assert (external_userid, open_kfid) == (EXTERNAL, OPEN_KFID)
-    assert head and tail
-    assert [item_id for item_id, _ in items] == ["continue_ai", "wait_human"]
-    assert [content for _, content in items] == ["继续问AI", "等人工联系我"]
+    # 菜单只有一个选项：取消转人工
+    assert "不想等人工" in head
+    assert tail == ""
+    assert [item_id for item_id, _ in items] == ["cancel_handoff"]
+    assert [content for _, content in items] == ["取消转人工"]
+    # 提示里的秒数按配置值写死（60），不做"假装跳秒"的倒计时
+    prompt = kf_stub.sent[1][2]
+    assert "60 秒" in prompt and "随时取消" in prompt
+    assert ai_guard.check_output(prompt, {"60"}).ok
 
     session = get_session_factory()()
     try:
@@ -795,9 +799,25 @@ def test_handoff_sends_menu_and_defers_transfer(client, kf_settings, kf_stub) ->
     assert kf_stub.trans == [(EXTERNAL, OPEN_KFID, 2, "")]
 
 
-def test_non_text_handoff_also_sends_menu(client, kf_settings, kf_stub) -> None:
+def test_handoff_prompt_renders_configured_grace_seconds(
+    client, kf_settings, kf_stub, monkeypatch
+) -> None:
+    """提示里的秒数必须来自配置，不是代码里另写一个常量。"""
+    from app.core.config import get_settings
+
+    monkeypatch.setenv("WECOM_KF_HANDOFF_GRACE_SECONDS", "30")
+    get_settings.cache_clear()
+
+    _post_event(client, kf_stub, [_text_item("kf-menu-13", "怎么交单")])
+
+    prompt = kf_stub.sent[-1][2]
+    assert "30 秒" in prompt
+    assert ai_guard.check_output(prompt, {"30"}).ok
+
+
+def test_non_text_handoff_also_sends_prompt_and_menu(client, kf_settings, kf_stub) -> None:
     _post_event(client, kf_stub, [_image_item("kf-menu-9")])
-    assert kf_stub.events == ["text", "menu"]
+    assert kf_stub.events == ["text", "text", "menu"]
 
 
 def test_menu_send_failure_does_not_block_handoff(client, kf_settings, kf_stub) -> None:
@@ -818,76 +838,142 @@ def test_menu_send_failure_does_not_block_handoff(client, kf_settings, kf_stub) 
     assert kf_stub.trans == [(EXTERNAL, OPEN_KFID, 2, "")]
 
 
-def test_menu_continue_ai_ends_human_and_next_question_goes_to_ai(
+def test_menu_cancel_handoff_during_grace_stays_with_ai(
     client, kf_settings, kf_stub, monkeypatch, live_llm
 ) -> None:
-    """点「继续问AI」：结束人工会话 + 交还 AI；下一句话直接由 AI 回答，且上下文不清空。"""
-    session, conv_id, _ = _seed_handoff([(60, 3)])
-    session.close()
-    kf_stub.state = 3
-
-    _post_event(client, kf_stub, [_menu_click_item("kf-menu-2", "continue_ai", "继续问AI")])
-
-    # 人工会话刚结束时 send_msg 必然 95018，所以这里不回话，只做状态机
-    assert kf_stub.trans == [(EXTERNAL, OPEN_KFID, 4, "")]
-    assert kf_stub.sent == []
-
-    check = get_session_factory()()
-    try:
-        row = check.get(wecom_models.WeComKfInbound, "kf-menu-2")
-        assert row is not None and row.status == "done" and row.error == "menu:continue_ai"
-        conv = check.get(Conversation, conv_id)
-        assert conv is not None and conv.status == "open" and conv.handoff_at is None
-        # 保留上下文：客户点「继续问AI」要的是接着问，不是从零开始
-        assert conv.context_reset_at is None
-    finally:
-        check.close()
-
-    # 客户下一句话：state 回到 0（未处理），AI 正常回答
-    model = StubModel(answer=INNER_TEXT_ANSWER)
-    monkeypatch.setattr(wecom_kf_flow, "get_chat_model", lambda: model)
-    kf_stub.state = 0
-    _post_event(client, kf_stub, [_text_item("kf-menu-3", "那审核要多久")])
-    assert (EXTERNAL, OPEN_KFID, INNER_TEXT_ANSWER) in kf_stub.sent
-
-
-def test_menu_continue_ai_sends_opening_immediately(client, kf_settings, kf_stub) -> None:
-    """待入队阶段（state=1）点「继续问AI」：必须当场收到 AI 开场白，而不是静默等下一条。"""
+    """宽限期内点「取消转人工」：不 trans、回一句确认、本地回到 AI；下一句仍由 AI 回答。"""
     session, conv_id, _ = _seed_pending(10)
     session.close()
     kf_stub.state = 1
 
-    _post_event(client, kf_stub, [_menu_click_item("kf-menu-11", "continue_ai", "继续问AI")])
+    _post_event(client, kf_stub, [_menu_click_item("kf-menu-11", "cancel_handoff", "取消转人工")])
 
-    assert len(kf_stub.sent) == 1
-    opening = kf_stub.sent[0][2]
-    assert "接着刚才的聊" in opening
-    # 开场白必须过既有输出校验：无数字、无链接、无服务承诺
-    assert ai_guard.check_output(opening, set()).ok
     assert kf_stub.trans == []
+    assert kf_stub.sent == [(EXTERNAL, OPEN_KFID, wecom_kf_flow.CANCEL_HANDOFF_REPLY)]
+    # 确认话术必须过既有输出校验：无数字、无链接、无服务承诺
+    assert ai_guard.check_output(wecom_kf_flow.CANCEL_HANDOFF_REPLY, set()).ok
     check = get_session_factory()()
     try:
         conv = check.get(Conversation, conv_id)
         assert conv is not None and conv.status == "open" and conv.handoff_at is None
         # 保留转人工之前的上下文
         assert conv.context_reset_at is None
+        row = check.get(wecom_models.WeComKfInbound, "kf-menu-11")
+        assert row is not None and row.status == "done"
+        assert row.error == "menu:cancel_handoff:ok"
+        # 取消之后不会再被后台扫描转进人工队列
+        stats = wecom_kf_flow.promote_pending_handoffs(
+            check, kf_stub, now=wecom_kf_flow.now_cn() + timedelta(seconds=61)
+        )
+        assert stats == {"promoted": 0, "skipped": 0, "failed": 0}
+    finally:
+        check.close()
+
+    model = StubModel(answer=INNER_TEXT_ANSWER)
+    monkeypatch.setattr(wecom_kf_flow, "get_chat_model", lambda: model)
+    _post_event(client, kf_stub, [_text_item("kf-menu-3", "那审核要多久")])
+    assert (EXTERNAL, OPEN_KFID, INNER_TEXT_ANSWER) in kf_stub.sent
+    assert kf_stub.trans == []
+
+
+def test_question_during_grace_cancels_handoff_and_ai_answers(
+    client, kf_settings, kf_stub, monkeypatch, live_llm
+) -> None:
+    """宽限期内客户直接问别的：视为取消转接，AI 正常作答，不进人工队列。"""
+    session, conv_id, _ = _seed_pending(10)
+    session.close()
+    kf_stub.state = 1
+    model = StubModel(answer=INNER_TEXT_ANSWER)
+    monkeypatch.setattr(wecom_kf_flow, "get_chat_model", lambda: model)
+
+    _post_event(client, kf_stub, [_text_item("kf-menu-14", "怎么交单")])
+
+    assert kf_stub.trans == []
+    assert kf_stub.sent == [(EXTERNAL, OPEN_KFID, f"{TRANSITION_LEAD}{INNER_TEXT_ANSWER}")]
+    check = get_session_factory()()
+    try:
+        conv = check.get(Conversation, conv_id)
+        assert conv is not None and conv.status == "open" and conv.handoff_at is None
+        row = check.get(wecom_models.WeComKfInbound, "kf-menu-14")
+        assert row is not None and row.status == "done"
+        stats = wecom_kf_flow.promote_pending_handoffs(
+            check, kf_stub, now=wecom_kf_flow.now_cn() + timedelta(seconds=61)
+        )
+        assert stats == {"promoted": 0, "skipped": 0, "failed": 0}
     finally:
         check.close()
 
 
-def test_menu_wait_human_during_grace_transfers(client, kf_settings, kf_stub) -> None:
-    """宽限期内点「等人工」：立刻转人工，不再等宽限到期。"""
-    session, conv_id, _ = _seed_pending(10)
+def test_explicit_human_request_during_grace_transfers_immediately(
+    client, kf_settings, kf_stub
+) -> None:
+    """宽限期内客户明确要人工（「等人工」）：立即 trans，不等宽限到期。"""
+    session, conv_id, now = _seed_pending(10)
     session.close()
     kf_stub.state = 1
 
-    _post_event(client, kf_stub, [_menu_click_item("kf-menu-12", "wait_human", "等人工联系我")])
+    _post_event(client, kf_stub, [_text_item("kf-menu-12", "我等人工吧")])
 
     assert kf_stub.trans == [(EXTERNAL, OPEN_KFID, 2, "")]
+    assert kf_stub.sent == []
     check = get_session_factory()()
     try:
         conv = check.get(Conversation, conv_id)
         assert conv is not None and conv.status == wecom_kf_flow.HANDOFF_WAIT
+        row = check.get(wecom_models.WeComKfInbound, "kf-menu-12")
+        assert row is not None and row.status == "done" and row.error == "handoff_now"
+        # 明确要人工：过了短阈值也不抢回（按长阈值算）
+        stats = wecom_kf_flow.reclaim_idle_handoffs(
+            check, kf_stub, now=now + timedelta(seconds=1000)
+        )
+        assert stats["reclaimed"] == 0
+        assert check.get(Conversation, conv_id).status == wecom_kf_flow.HANDOFF_WAIT
+    finally:
+        check.close()
+
+
+def test_menu_cancel_handoff_after_transfer_ends_human_session(
+    client, kf_settings, kf_stub
+) -> None:
+    """已经进了人工队列（state=3）才点取消：发不出消息，沿用旧路径结束人工会话交还 AI。"""
+    session, conv_id, _ = _seed_handoff([(60, 3)])
+    session.close()
+    kf_stub.state = 3
+
+    _post_event(client, kf_stub, [_menu_click_item("kf-menu-2", "cancel_handoff", "取消转人工")])
+
+    # 人工会话刚结束时 send_msg 必然 95018，所以这里不回话，只做状态机
+    assert kf_stub.trans == [(EXTERNAL, OPEN_KFID, 4, "")]
+    assert kf_stub.sent == []
+    check = get_session_factory()()
+    try:
+        row = check.get(wecom_models.WeComKfInbound, "kf-menu-2")
+        assert row is not None and row.status == "done"
+        assert row.error == "menu:cancel_handoff:human"
+        conv = check.get(Conversation, conv_id)
+        assert conv is not None and conv.status == "open" and conv.handoff_at is None
+        assert conv.context_reset_at is None
+    finally:
+        check.close()
+
+
+def test_menu_cancel_handoff_after_grace_is_not_honored(client, kf_settings, kf_stub) -> None:
+    """宽限已过期才点取消：限时已过，按到期逻辑入队，不再按取消处理。"""
+    session, conv_id, _ = _seed_pending(90)
+    session.close()
+    kf_stub.state = 1
+
+    _post_event(client, kf_stub, [_menu_click_item("kf-menu-16", "cancel_handoff", "取消转人工")])
+
+    assert kf_stub.trans == [(EXTERNAL, OPEN_KFID, 2, "")]
+    assert kf_stub.sent == []
+    check = get_session_factory()()
+    try:
+        conv = check.get(Conversation, conv_id)
+        assert conv is not None and conv.status == "handoff"
+        row = check.get(wecom_models.WeComKfInbound, "kf-menu-16")
+        assert row is not None and row.status == "done"
+        assert row.error == "menu:cancel_handoff_expired"
     finally:
         check.close()
 
@@ -935,46 +1021,6 @@ def test_kf_rejects_h5_only_handoff_wording(
         assert str(trace.blocked_reason).startswith("channel_mismatch:")
     finally:
         session.close()
-
-
-def test_menu_wait_human_keeps_human_and_skips_short_reclaim(client, kf_settings, kf_stub) -> None:
-    session, conv_id, now = _seed_handoff([(60, 3)])
-    session.close()
-    kf_stub.state = 3
-
-    _post_event(client, kf_stub, [_menu_click_item("kf-menu-4", "wait_human", "等人工联系我")])
-
-    # 已经在人工手里，不必再 trans 一次
-    assert kf_stub.trans == []
-    check = get_session_factory()()
-    try:
-        conv = check.get(Conversation, conv_id)
-        assert conv is not None and conv.status == wecom_kf_flow.HANDOFF_WAIT
-        row = check.get(wecom_models.WeComKfInbound, "kf-menu-4")
-        assert row is not None and row.status == "done" and row.error == "menu:wait_human"
-        # 客户明确要等人工：即使过了短阈值也不抢回
-        stats = wecom_kf_flow.reclaim_idle_handoffs(check, kf_stub, now=now + timedelta(seconds=1000))
-        assert stats["reclaimed"] == 0
-        assert check.get(Conversation, conv_id).status == wecom_kf_flow.HANDOFF_WAIT
-    finally:
-        check.close()
-
-
-def test_menu_wait_human_requeues_when_ai_still_owns_session(client, kf_settings, kf_stub) -> None:
-    """首次转人工可能因接待人不可用没进队列（95014）：客户明确要等人工时补一次。"""
-    session, conv_id, _ = _seed_handoff([(60, 3)])
-    session.close()
-    kf_stub.state = 1
-
-    _post_event(client, kf_stub, [_menu_click_item("kf-menu-5", "wait_human", "等人工联系我")])
-
-    assert kf_stub.trans == [(EXTERNAL, OPEN_KFID, 2, "")]
-    check = get_session_factory()()
-    try:
-        conv = check.get(Conversation, conv_id)
-        assert conv is not None and conv.status == wecom_kf_flow.HANDOFF_WAIT
-    finally:
-        check.close()
 
 
 def test_unknown_menu_id_is_ignored(client, kf_settings, kf_stub) -> None:
@@ -1049,6 +1095,191 @@ def test_event_without_ids_does_not_create_conversation(client, kf_settings, kf_
     assert kf_stub.sent == []
 
 
+# ---------------------------------------------------------------- 欢迎语按 open_kfid 分流
+def test_service_kfid_enter_session_sends_member_welcome(
+    client, kf_settings, kf_stub, live_llm
+) -> None:
+    """「金卢比网络客服」的进入欢迎语面向合作会员：查使用指南/订单结算进度。"""
+    from app.services.ai_chat import WELCOME_SERVICE_LIVE
+
+    _post_event(
+        client, kf_stub, [_enter_session_item("kf-ev-svc-1", open_kfid=OPEN_KFID_SERVICE)]
+    )
+
+    assert kf_stub.sent == [(EXTERNAL, OPEN_KFID_SERVICE, WELCOME_SERVICE_LIVE)]
+    assert WELCOME_SERVICE_LIVE.startswith("尊贵的金卢比会员")
+    assert "使用指南" in WELCOME_SERVICE_LIVE and "结算进度" in WELCOME_SERVICE_LIVE
+
+    # 欢迎语要落进会话审计，同时它也是"已招呼过"的去重依据
+    session = get_session_factory()()
+    try:
+        conv = session.get(
+            Conversation, wecom_kf_flow.conversation_id(OPEN_KFID_SERVICE, EXTERNAL)
+        )
+        assert conv is not None
+        outbound = (
+            session.query(Message)
+            .filter(Message.conversation_id == conv.id, Message.direction == "outbound")
+            .all()
+        )
+        assert [m.content for m in outbound] == [WELCOME_SERVICE_LIVE]
+    finally:
+        session.close()
+
+
+def test_onboarding_kfid_enter_session_keeps_onboarding_welcome(
+    client, kf_settings, kf_stub, live_llm
+) -> None:
+    from app.services.ai_chat import GREETING_LIVE
+
+    _post_event(client, kf_stub, [_enter_session_item("kf-ev-onb-1")])
+
+    assert kf_stub.sent == [(EXTERNAL, OPEN_KFID, GREETING_LIVE)]
+
+
+def test_unknown_kfid_enter_session_falls_back_to_onboarding_welcome(
+    client, kf_settings, kf_stub, live_llm
+) -> None:
+    from app.services.ai_chat import GREETING_LIVE
+
+    _post_event(client, kf_stub, [_enter_session_item("kf-ev-unk-1", open_kfid=OPEN_KFID_UNKNOWN)])
+
+    assert kf_stub.sent == [(EXTERNAL, OPEN_KFID_UNKNOWN, GREETING_LIVE)]
+
+
+def test_demo_mode_uses_demo_welcome_for_each_account(client, kf_settings, kf_stub) -> None:
+    """演示模式下两套欢迎语都要说明现状并转人工，不能假装 AI 可用。"""
+    from app.services.ai_chat import GREETING_DEMO_KF, WELCOME_SERVICE_DEMO
+
+    _post_event(client, kf_stub, [_enter_session_item("kf-ev-demo-1")])
+    _post_event(
+        client, kf_stub, [_enter_session_item("kf-ev-demo-2", open_kfid=OPEN_KFID_SERVICE)]
+    )
+
+    assert kf_stub.sent == [
+        (EXTERNAL, OPEN_KFID, GREETING_DEMO_KF),
+        (EXTERNAL, OPEN_KFID_SERVICE, WELCOME_SERVICE_DEMO),
+    ]
+
+
+@pytest.mark.parametrize("state", [2, 3, 4])
+def test_enter_session_skipped_when_state_not_sendable(
+    client, kf_settings, kf_stub, state
+) -> None:
+    """只有 0/1 允许 send_msg：排队/人工/已结束一律跳过，不重试、不猜状态。"""
+    kf_stub.state = state
+    msgid = f"kf-ev-state-{state}"
+
+    _post_event(client, kf_stub, [_enter_session_item(msgid)])
+
+    assert kf_stub.sent == []
+    assert kf_stub.send_attempts == 0
+    session = get_session_factory()()
+    try:
+        row = session.get(wecom_models.WeComKfInbound, msgid)
+        assert row is not None and row.status == "skipped"
+        assert row.error == f"service_state={state}"
+    finally:
+        session.close()
+
+
+def test_enter_session_skipped_when_state_query_fails(client, kf_settings, kf_stub) -> None:
+    kf_stub.state_error = "service_state/get errcode=95016"
+
+    _post_event(client, kf_stub, [_enter_session_item("kf-ev-state-err")])
+
+    assert kf_stub.sent == []
+    assert kf_stub.send_attempts == 0
+    session = get_session_factory()()
+    try:
+        row = session.get(wecom_models.WeComKfInbound, "kf-ev-state-err")
+        assert row is not None and row.status == "skipped"
+        assert row.error == f"service_state={wecom_kf_flow.SERVICE_STATE_UNKNOWN}"
+    finally:
+        session.close()
+
+
+def test_duplicate_enter_session_does_not_resend_welcome(
+    client, kf_settings, kf_stub, live_llm
+) -> None:
+    """同一会话短时间内重复进入：只招呼一次，第二条事件记账后跳过。"""
+    _post_event(
+        client,
+        kf_stub,
+        [_enter_session_item("kf-ev-dup-1"), _enter_session_item("kf-ev-dup-2")],
+    )
+
+    assert len(kf_stub.sent) == 1
+    session = get_session_factory()()
+    try:
+        rows = {
+            row.msgid: row
+            for row in session.query(wecom_models.WeComKfInbound)
+            .filter(wecom_models.WeComKfInbound.msgid.in_(("kf-ev-dup-1", "kf-ev-dup-2")))
+            .all()
+        }
+        assert rows["kf-ev-dup-1"].status == "done"
+        assert rows["kf-ev-dup-2"].status == "skipped"
+        assert rows["kf-ev-dup-2"].error == "welcome_duplicate"
+    finally:
+        session.close()
+
+
+def test_welcome_resends_after_dedupe_window(client, kf_settings, kf_stub, live_llm) -> None:
+    """超过去重窗口后再进入：可以再招呼一次（不是永久只发一条）。"""
+    _post_event(client, kf_stub, [_enter_session_item("kf-ev-win-1")])
+    assert len(kf_stub.sent) == 1
+
+    session = get_session_factory()()
+    try:
+        conv_id = wecom_kf_flow.conversation_id(OPEN_KFID, EXTERNAL)
+        for message in session.query(Message).filter(Message.conversation_id == conv_id).all():
+            message.occurred_at = message.occurred_at - timedelta(seconds=601)
+        session.commit()
+    finally:
+        session.close()
+
+    _post_event(client, kf_stub, [_enter_session_item("kf-ev-win-2")])
+    assert len(kf_stub.sent) == 2
+
+
+def test_all_welcome_texts_pass_output_and_channel_guard(kf_settings) -> None:
+    """配置里的每条欢迎语都必须过输出校验与渠道校验：改坏了在这里暴露，不靠线上静默丢弃。"""
+    from app.services.ai_chat import KF_WELCOME_TEXTS, kf_welcome
+
+    for persona, texts in KF_WELCOME_TEXTS.items():
+        for mode, text in texts.items():
+            output = ai_guard.check_output(text, set())
+            assert output.ok, f"{persona}/{mode}: {output.reason}"
+            assert ai_guard.check_channel_output(text, ai_guard.CHANNEL_WECOM_KF).ok
+
+    assert kf_welcome(OPEN_KFID_SERVICE) == KF_WELCOME_TEXTS["service"]["live"]
+    assert kf_welcome(OPEN_KFID_SERVICE, demo=True) == KF_WELCOME_TEXTS["service"]["demo"]
+    assert kf_welcome(OPEN_KFID) == KF_WELCOME_TEXTS["onboarding"]["live"]
+    assert kf_welcome(OPEN_KFID_UNKNOWN) == KF_WELCOME_TEXTS["onboarding"]["live"]
+    assert kf_welcome("") == KF_WELCOME_TEXTS["onboarding"]["live"]
+
+
+def test_invalid_welcome_text_is_marked_failed_instead_of_silently_sent(
+    client, kf_settings, kf_stub, monkeypatch
+) -> None:
+    """文案校验不过就不发（发出去就是对外承诺），但要标 failed 让告警看得见。"""
+    monkeypatch.setattr(
+        wecom_kf_flow, "kf_welcome", lambda open_kfid="", **_kw: "加我微信领资料：https://x.example"
+    )
+
+    _post_event(client, kf_stub, [_enter_session_item("kf-ev-bad-1")])
+
+    assert kf_stub.sent == []
+    session = get_session_factory()()
+    try:
+        row = session.get(wecom_models.WeComKfInbound, "kf-ev-bad-1")
+        assert row is not None and row.status == "failed"
+        assert row.error.startswith("welcome_invalid:")
+    finally:
+        session.close()
+
+
 def test_handoff_keyword_creates_task_and_transfers(
     client, kf_settings, kf_stub, monkeypatch, live_llm
 ) -> None:
@@ -1058,7 +1289,8 @@ def test_handoff_keyword_creates_task_and_transfers(
 
     resp = _post_event(client, kf_stub, [_text_item("kf-msg-20", "我要转人工")])
     assert resp.status_code == 200
-    assert len(kf_stub.sent) == 1
+    # 固定应答 + 转人工提示（秒数按配置渲染）
+    assert len(kf_stub.sent) == 2
     reply = kf_stub.sent[0][2]
     # 企微客服直接回固定应答，不拼模型答案（避免与渠道指路重复）
     assert reply == ai_guard.handoff_ack(ai_guard.CHANNEL_WECOM_KF)

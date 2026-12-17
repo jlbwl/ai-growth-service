@@ -79,6 +79,11 @@ class Settings(BaseSettings):
     # 这样客户点「继续问AI」时还能在 state=1 下立刻收到开场白（trans 后 send_msg 会 95018/95013）。
     # <=0 表示不宽限，按旧行为立即转人工。
     wecom_kf_handoff_grace_seconds: int = Field(60, alias="WECOM_KF_HANDOFF_GRACE_SECONDS")
+    # 欢迎语去重窗口（秒）：同一会话在该时长内只发一次 enter_session 欢迎语，避免客户反复进出刷屏；
+    # <=0 关闭去重（每次进入都发）。
+    wecom_kf_welcome_dedupe_seconds: int = Field(
+        600, alias="WECOM_KF_WELCOME_DEDUPE_SECONDS"
+    )
     # 答疑上下文的时间窗口（秒）：超过该时长没有互动就视为新会话，不再带旧历史；<=0 关闭
     chat_context_ttl_seconds: int = Field(1800, alias="CHAT_CONTEXT_TTL_SECONDS")
     # 微信客服「账号内换人设」：切换后该人设的粘性窗口（秒），窗口内模糊追问不换人设；<=0 关闭

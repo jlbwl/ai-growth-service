@@ -33,11 +33,14 @@ from app.db.models import AiTrace, Conversation, HumanTask, Message
 from app.services import ai_guard, identity_verify, kb, kb_store, lead_capture, persona_router
 from app.services.conversation_state import reset_conversation_to_ai
 from app.services.llm_client import (
+    KF_PERSONA_ONBOARDING,
+    KF_PERSONA_SERVICE,
     ChatModel,
     Completion,
     LLMError,
     StreamingChatModel,
     build_user_prompt,
+    kf_persona,
     resolve_system_prompt,
 )
 from app.services.rate_limit import Decision, Limits, RateLimiter
@@ -64,6 +67,28 @@ GREETING_LIVE = "你好，我是入驻流程答疑助手。可以问我注册、
 GREETING_DEMO = "AI 答疑暂未开启，暂时无法回答流程问题；你可以在页面表单留个手机号，我们会安排人工联系你。"
 # 企微客服没有页面表单：演示模式只说明现状并转人工，不指路到 h5 入口。
 GREETING_DEMO_KF = "AI 答疑暂未开启，暂时无法回答流程问题；你可以直接在这里留言，我们会安排人工联系你。"
+
+# 「金卢比网络客服」面向正在合作的会员：欢迎语指向使用指南与订单结算进度，
+# 与入驻咨询同一套口吻，但不引导注册入驻。
+WELCOME_SERVICE_LIVE = (
+    "尊贵的金卢比会员，有什么能帮到您的？"
+    "使用指南或者查订单结算进度您尽管说，我都能帮您看看！"
+)
+WELCOME_SERVICE_DEMO = "AI 答疑暂未开启，暂时回答不了业务问题；你可以直接在这里留言，我们会安排人工联系你。"
+
+# 企微客服欢迎语集中配置：先按 open_kfid 定人设（见 llm_client.kf_persona），再按模式取文案。
+# 流程代码只调 kf_welcome()，不写文案——改一句话只改这张表。
+KF_WELCOME_TEXTS: dict[str, dict[str, str]] = {
+    KF_PERSONA_ONBOARDING: {"live": GREETING_LIVE, "demo": GREETING_DEMO_KF},
+    KF_PERSONA_SERVICE: {"live": WELCOME_SERVICE_LIVE, "demo": WELCOME_SERVICE_DEMO},
+}
+
+
+def kf_welcome(open_kfid: str = "", *, demo: bool = False) -> str:
+    """按 open_kfid 选欢迎语：未登记/缺失的客服账号一律回落「入驻咨询」那一套。"""
+    texts = KF_WELCOME_TEXTS[kf_persona(open_kfid)]
+    return texts["demo" if demo else "live"]
+
 
 # 转人工意图：命中即视为需要人工介入（仍用知识库文案回复，但同时落 human_tasks 并转企微人工）
 # 只收"明确要人"的词，避免"退款流程是什么"这类流程问答被误判——那几个词只在无召回时自然兜底。

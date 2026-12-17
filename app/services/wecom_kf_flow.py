@@ -16,22 +16,34 @@
   2 待接入池排队 / 3 由人工接待 / 4 已结束）：只有 0、1 允许 `send_msg`；2、3 时只记账，
   2 额外落 `human_tasks` 交人工接入，避免盲目发送导致一堆 95018。
 
-转人工的出口（客户不用记任何暗语，只点按钮）：
-- 转人工的那一刻先发回复 + 一条可点菜单（msgtype=msgmenu，「继续问 AI」/「等人工联系我」），
-  **先不 trans**：会话留在 state=0/1，本地标记 `handoff_pending`，宽限
+欢迎语（`enter_session` 事件）：
+- 文案集中在 `ai_chat.KF_WELCOME_TEXTS`，按 `open_kfid` 选人设后取，流程代码不写文案；
+  「金卢比网络客服」面向合作会员，其余（含未登记账号）回落入驻咨询那一套；
+- 事件报文的 `open_kfid/external_userid` 只在 `event` 子对象里（顶层没有），由落库时补齐；
+- 只有 `service_state` 为 0/1 才发，2/3/4 或查询失败直接跳过，不重试、不猜状态；
+- 发送前过 `ai_guard.check_output`（数字白名单/无承诺/无链接）+ 渠道校验，不过就标 failed；
+- 同一会话在 `WECOM_KF_WELCOME_DEDUPE_SECONDS` 内只发一次，客户反复进出不刷屏。
+
+转人工的出口（转人工倒计时 + 可取消）：
+- 转人工的那一刻先发回复 + 一句转人工提示 + 一条只有一个选项的菜单（msgtype=msgmenu，
+  「取消转人工」），**先不 trans**：会话留在 state=0/1，本地标记 `handoff_pending`，宽限
   `WECOM_KF_HANDOFF_GRACE_SECONDS`（默认 60s）后才进人工队列；
+- 微信消息是静态的：提示里的秒数按配置值写死（配 60 就写 60 秒），**不做跳秒倒计时**；
 - 为什么不能转完再发：实测 state=2/3/4 下 send_msg 一律 95018，trans(4) 后立刻发又报 95013。
-  留在 state=1 才能保证客户点「继续问AI」时立刻收到一句 AI 开场白；
+  留在 state=1 才能保证客户取消时立刻收到一句确认；
 - 客户点菜单后，企微按文本消息回传：`msgtype=text` + `text.menu_id`（2026-12-17 生产实测），
   因此不需要额外订阅事件，老的 `text.content` 路径也不受影响；
-- 点「继续问 AI」= 取消待入队，**保留上下文**，在当前 state 下直接发开场白并交还 AI；
-- 点「等人工联系我」= 立刻 trans，本地标记 `handoff_wait`，改用长阈值，不再抢回会话；
-- 宽限期内客户不选、人工也没接入：到点自动 trans 进人工队列。
+- 宽限期内点「取消转人工」= 取消待入队，**保留上下文**，当场回一句确认并交还 AI；
+- 宽限期内客户直接问别的 = 视为取消转接，清掉待转接标记，由 AI 正常作答；
+- 宽限期内客户明确要人工（「转人工」「等人工」等）= 立刻 trans，本地标记 `handoff_wait`，
+  改用长阈值，不再抢回会话；
+- 宽限到期仍未取消：按原逻辑转人工（有接待人 trans(3)，无接待人/失败回落 trans(2)）。
 """
 
 from __future__ import annotations
 
 import hashlib
+import re
 import threading
 import time
 import xml.etree.ElementTree as ET
@@ -50,10 +62,9 @@ from app.db.models import Conversation, HumanTask, Message
 from app.db.wecom_models import WeComKfCursor, WeComKfInbound
 from app.services import ai_guard
 from app.services.ai_chat import (
-    GREETING_DEMO_KF,
-    GREETING_LIVE,
     answer_question,
     ip_hash,
+    kf_welcome,
     new_id,
     redact_user_text,
 )
@@ -62,10 +73,8 @@ from app.services.conversation_state import (
     reset_conversation_to_ai,
 )
 from app.services.llm_client import (
-    KF_PERSONA_SERVICE,
     ChatModel,
     get_chat_model,
-    kf_persona,
 )
 from app.services.wecom_kf_client import WeComKfClient, WeComKfError
 
@@ -81,28 +90,30 @@ ORIGIN_SERVICER = 5  # 接待人员在工作台回复客户
 NON_TEXT_REPLY = "目前只支持文字提问，这条内容我已转给人工客服处理。"
 RATE_LIMIT_REPLY = "提问有点频繁，请稍后再发一次。"
 
-# 转人工时附带的菜单：客户点哪一项，企微都以 `msgtype=text` + `text.menu_id` 回传
-MENU_CONTINUE_AI = "continue_ai"
-MENU_WAIT_HUMAN = "wait_human"
-MENU_HEAD = "需要我继续帮你答疑，还是等人工同事联系你？"
-MENU_TAIL = "点上面的选项就行"
-MENU_ITEMS = ((MENU_CONTINUE_AI, "继续问AI"), (MENU_WAIT_HUMAN, "等人工联系我"))
+# 转人工时附带的单选项菜单：客户点它，企微都以 `msgtype=text` + `text.menu_id` 回传
+MENU_CANCEL_HANDOFF = "cancel_handoff"
+MENU_HEAD = "不想等人工？点下面继续问我"
+MENU_ITEMS = ((MENU_CANCEL_HANDOFF, "取消转人工"),)
 
-# 客户主动选了「等人工联系我」：仍算人工接管，但改用长阈值，不按"无人应答"抢回
+# 转人工提示：微信消息是静态的，只按配置值写死秒数，不做"跳秒倒计时"
+HANDOFF_PROMPT = "正在为你转接人工同事，{grace} 秒内可以随时取消；继续问我也可以。"
+# 取消转接后的确认：固定文案，必须能过输出校验（无数字/链接/服务承诺）
+CANCEL_HANDOFF_REPLY = "好嘞，那就继续由我帮你答～"
+
+# 宽限期内客户明确要人工：立即 trans，不用等宽限到期
+_HUMAN_REQUEST_PATTERN = re.compile(
+    r"转人工|人工客服|人工服务|真人|找人工|要人工|等人工|人工接待|叫人工|接人工"
+)
+
+# 客户主动要人工：仍算人工接管，但改用长阈值，不按"无人应答"抢回
 HANDOFF_WAIT = "handoff_wait"
-# 已请求人工但还没 trans：会话仍在 state=0/1，宽限期内等客户点菜单或到期自动入队
+# 已请求人工但还没 trans：会话仍在 state=0/1，宽限期内等客户取消或到期自动入队
 HANDOFF_PENDING = "handoff_pending"
 
-# 点「继续问AI」后的开场白：必须是固定文案且能过输出校验（无数字/链接/服务承诺）
-RESUME_REPLY_ONBOARDING = "我是金卢比入驻答疑助手，接着刚才的聊哈～还有什么想继续问的？"
-RESUME_REPLY_SERVICE = "我是金卢比网络客服的 AI 助手，接着刚才的聊哈～还有什么想继续问的？"
 
-
-def resume_reply(open_kfid: str = "") -> str:
-    """按客服账号人设取「继续问AI」开场白。"""
-    if kf_persona(open_kfid) == KF_PERSONA_SERVICE:
-        return RESUME_REPLY_SERVICE
-    return RESUME_REPLY_ONBOARDING
+def is_human_request(text: str) -> bool:
+    """客户这句话是不是"我要人工"（宽限期内命中就立即转，不等到期）。"""
+    return bool(_HUMAN_REQUEST_PATTERN.search(text or ""))
 
 # 企微会话接待状态（service_state/get 返回值，官方《分配客服会话》94669）
 SERVICE_STATE_UNTREATED = 0  # 未处理：新会话，允许 send_msg
@@ -386,8 +397,10 @@ def _handle_row(
             )
 
     if conv.status == HANDOFF_PENDING:
-        # 已请求人工、还没 trans：宽限期内不插话，等客户点菜单；
-        # 到期后先补 trans 再按 handoff 记账（不依赖后台线程也能收敛）。
+        # 已请求人工、还没 trans（宽限期内，会话仍在 state=0/1）：
+        # - 到期后先补 trans 再按 handoff 记账（不依赖后台线程也能收敛）；
+        # - 客户明确要人工 → 立即 trans，不再等宽限；
+        # - 客户直接问别的 → 视为取消转接，清掉待转接标记后由 AI 正常作答。
         if _pending_expired(conv, when):
             _safe_trans_to_human(
                 client, row.external_userid, row.open_kfid, msgid=f"expire:{row.msgid}"
@@ -395,6 +408,12 @@ def _handle_row(
             conv.status = "handoff"
             db.commit()
             logger.info("[kf] 转人工宽限到期，补入队 conv=%s", conv.id)
+        elif row.msgtype == "text" and is_human_request(row.content):
+            _transfer_pending_now(db, client, conv, row, when)
+            return _mark(db, row, "done", "handoff_now")
+        elif row.msgtype == "text":
+            _cancel_pending_handoff(db, conv)
+            logger.info("[kf] 宽限期内客户继续提问，视为取消转接 conv=%s", conv.id)
         else:
             _store_message(db, conv_id, "inbound", row.content, f"{CHANNEL}:{row.msgid}", when)
             db.commit()
@@ -467,55 +486,47 @@ def _handle_menu_click(
     state: int,
     choice: str,
 ) -> str:
-    """客户点了转人工时那条菜单：选"继续问 AI"就交还 AI，选"等人工"就继续等。
+    """客户点了转人工时那条单选项菜单：点「取消转人工」就取消转接、交还 AI。
 
-    新流程下转人工时还没 trans（本地 `handoff_pending`，会话仍在 state=0/1），
-    所以点「继续问AI」时可以直接发一句开场白，不需要等客户再发消息。
-    若会话已经在人工手里（state=2/3，多为旧流程/宽限已到期），send_msg 会被拒，
-    只能沿用旧行为：trans(4) 结束人工会话，下一句由 AI 回答。
-    点击本身不写进 `messages`：它是控制信号，不是客户的话术。
+    转人工时还没 trans（本地 `handoff_pending`，会话仍在 state=0/1），所以宽限期内点取消
+    可以直接回一句确认，不需要等客户再发消息；宽限已过期才点，按到期处理（trans 进人工队列）。
+    若会话已经在人工手里（state=2/3），send_msg 会被拒，只能沿用旧路径：trans(4) 结束人工会话，
+    下一句由 AI 回答。点击本身不写进 `messages`：它是控制信号，不是客户的话术。
     """
 
-    if choice == MENU_CONTINUE_AI:
-        if state in (SERVICE_STATE_HUMAN, SERVICE_STATE_QUEUED):
-            reset_conversation_to_ai(
-                db, conv, client, reason="menu_continue_ai", now=when, reset_context=False
-            )
-            logger.info("[kf] 客户点「继续问AI」交还AI（人工态，稍后由下一句触发）conv=%s", conv.id)
-            return _mark(db, row, "done", "menu:continue_ai")
+    if choice != MENU_CANCEL_HANDOFF:
+        return _mark(db, row, "skipped", f"menu:{choice[:24]}")
 
-        # state=0/1（或查询失败）：先发开场白，再同步本地为 AI 接管。
-        opening = resume_reply(row.open_kfid)
-        outcome = _safe_send(client, row, opening)
-        if outcome == SEND_OK:
-            _store_message(
-                db, conv.id, "outbound", opening, f"{CHANNEL}:resume:{row.msgid}", when
-            )
-        conv.status = "open"
-        conv.handoff_at = None
-        db.commit()
-        logger.info(
-            "[kf] 客户点「继续问AI」，已发开场白 conv=%s state=%s send=%s",
-            conv.id,
-            state,
-            outcome,
+    if conv.status == HANDOFF_PENDING and _pending_expired(conv, when):
+        # 提示里说的"限时取消"已经过期：按到期逻辑入队，不再按取消处理
+        _safe_trans_to_human(
+            client, row.external_userid, row.open_kfid, msgid=f"cancel_expired:{row.msgid}"
         )
-        return _mark(
-            db, row, "done" if outcome != SEND_FAILED else "failed", f"menu:continue_ai:{outcome}"
-        )
-
-    if choice == MENU_WAIT_HUMAN:
-        if conv.handoff_at is None:
-            conv.handoff_at = when
-        conv.status = HANDOFF_WAIT
+        conv.status = "handoff"
         db.commit()
-        if state not in (SERVICE_STATE_HUMAN, SERVICE_STATE_QUEUED):
-            # 首次转人工可能因接待人不可用而没进队列，客户明确要等人工，这里补一次
-            _safe_trans_to_human(client, row.external_userid, row.open_kfid, row.msgid)
-        logger.info("[kf] 客户点「等人工」继续人工 conv=%s state=%s", conv.id, state)
-        return _mark(db, row, "done", "menu:wait_human")
+        logger.info("[kf] 取消转人工已过期，按期入队 conv=%s", conv.id)
+        return _mark(db, row, "done", "menu:cancel_handoff_expired")
 
-    return _mark(db, row, "skipped", f"menu:{choice[:24]}")
+    if state in (SERVICE_STATE_HUMAN, SERVICE_STATE_QUEUED):
+        reset_conversation_to_ai(
+            db, conv, client, reason="menu_cancel_handoff", now=when, reset_context=False
+        )
+        logger.info("[kf] 客户点「取消转人工」交还AI（人工态，稍后由下一句触发）conv=%s", conv.id)
+        return _mark(db, row, "done", "menu:cancel_handoff:human")
+
+    # state=0/1（或查询失败）：先回一句确认，再同步本地为 AI 接管，保留上下文。
+    outcome = _safe_send(client, row, CANCEL_HANDOFF_REPLY)
+    if outcome == SEND_OK:
+        _store_message(
+            db, conv.id, "outbound", CANCEL_HANDOFF_REPLY, f"{CHANNEL}:cancel:{row.msgid}", when
+        )
+    _cancel_pending_handoff(db, conv)
+    logger.info(
+        "[kf] 客户点「取消转人工」，已取消待入队 conv=%s state=%s send=%s", conv.id, state, outcome
+    )
+    return _mark(
+        db, row, "done" if outcome != SEND_FAILED else "failed", f"menu:cancel_handoff:{outcome}"
+    )
 
 
 def _handle_event(
@@ -531,20 +542,55 @@ def _handle_event(
     if conv.status in ("handoff", HANDOFF_WAIT, HANDOFF_PENDING):
         # 人工接管中/待入队：不插话，也不把状态改回来
         return _mark(db, row, "skipped", "handoff")
-    if state in (SERVICE_STATE_HUMAN, SERVICE_STATE_QUEUED):
-        # 客户一进来就已经在人工手里/排队：不打招呼，避免和客服抢话
+    # 官方 94669：只有 0（未处理）/1（由智能助手接待）允许 send_msg。
+    # 2/3/4 及状态查询失败一律跳过：不猜状态、不重试，避免反复撞 95018。
+    if state not in (SERVICE_STATE_UNTREATED, SERVICE_STATE_ASSISTANT):
         return _mark(db, row, "skipped", f"service_state={state}")
-    greeting = (
-        GREETING_LIVE
-        if get_settings().ai_mode == "live"
-        else GREETING_DEMO_KF
-    )
-    outcome = _safe_send(client, row, greeting)
+    if _welcome_sent_recently(db, conv.id, when):
+        # 客户反复进出同一条会话：短时间内只招呼一次，不刷屏
+        return _mark(db, row, "skipped", "welcome_duplicate")
+    welcome = kf_welcome(row.open_kfid, demo=get_settings().ai_mode != "live")
+    invalid = _output_invalid_reason(welcome)
+    if invalid:
+        # 文案是配置项：校验不过就不发（发出去就是对外承诺），但标 failed 让告警看得见，
+        # 同时由 tests/test_wecom_kf.py 对所有配置文案做校验，改坏了在 CI 就暴露。
+        logger.error("[kf] 欢迎语未通过输出校验 reason=%s msgid=%s", invalid, row.msgid)
+        return _mark(db, row, "failed", f"welcome_invalid:{invalid}")
+    outcome = _safe_send(client, row, welcome)
     if outcome == SEND_SESSION_INVALID:
         return _mark(db, row, "skipped", "session_status_invalid")
     if outcome == SEND_FAILED:
         return _mark(db, row, "failed", "send_failed")
+    _store_message(db, conv.id, "outbound", welcome, f"{CHANNEL}:welcome:{row.msgid}", when)
+    db.commit()
     return _mark(db, row, "done")
+
+
+def _output_invalid_reason(text: str, allowed: Optional[set[str]] = None) -> str:
+    """固定话术与模型答案共用同一套输出校验（数字白名单/无承诺/无链接）+ 渠道校验。"""
+    output = ai_guard.check_output(text, allowed or set())
+    if not output.ok:
+        return output.reason
+    channel = ai_guard.check_channel_output(text, CHANNEL)
+    return "" if channel.ok else channel.reason
+
+
+def _welcome_sent_recently(db: Session, conv_id: str, now: datetime) -> bool:
+    """同一会话在去重窗口内是否已经发过欢迎语；窗口 <=0 时关闭去重。"""
+    window = int(get_settings().wecom_kf_welcome_dedupe_seconds or 0)
+    if window <= 0:
+        return False
+    return (
+        db.query(Message.id)
+        .filter(
+            Message.conversation_id == conv_id,
+            Message.direction == "outbound",
+            Message.provider_msg_id.like(f"{CHANNEL}:welcome:%"),
+            Message.occurred_at >= now - timedelta(seconds=window),
+        )
+        .first()
+        is not None
+    )
 
 
 def _handle_text(
@@ -607,7 +653,7 @@ def _record_inbound(db: Session, conv: Conversation, row: WeComKfInbound, when: 
 
 
 def _mark_handoff(db: Session, conv: Conversation, when: datetime) -> None:
-    # 客户已经明确选了「等人工联系我」就不要降级成 handoff：那会让短阈值重新生效
+    # 客户已经明确说要人工（handoff_wait）就不要降级成 handoff：那会让短阈值重新生效
     if conv.status != HANDOFF_WAIT:
         conv.status = "handoff"
     if conv.handoff_at is None:
@@ -670,6 +716,25 @@ def _pending_expired(conv: Conversation, now: datetime) -> bool:
     return conv.handoff_at is not None and conv.handoff_at <= now - timedelta(seconds=grace)
 
 
+def _cancel_pending_handoff(db: Session, conv: Conversation) -> None:
+    """取消待入队：本地回到 AI 接待，不 trans，上下文保留（客户只是不想等，不是换话题）。"""
+    conv.status = "open"
+    conv.handoff_at = None
+    db.commit()
+
+
+def _transfer_pending_now(
+    db: Session, client: WeComKfClient, conv: Conversation, row: WeComKfInbound, when: datetime
+) -> None:
+    """宽限期内客户明确要人工：立即 trans，不再等宽限到期，并改用长阈值。"""
+    _record_inbound(db, conv, row, when)
+    _safe_trans_to_human(client, row.external_userid, row.open_kfid, row.msgid)
+    conv.status = HANDOFF_WAIT
+    conv.handoff_at = when
+    db.commit()
+    logger.info("[kf] 客户明确要人工，立即转接 conv=%s", conv.id)
+
+
 def _start_handoff(
     db: Session,
     client: WeComKfClient,
@@ -678,23 +743,25 @@ def _start_handoff(
     reason: str,
     write_task: Optional[bool] = None,
 ) -> None:
-    """转人工出口：回复已发 → 发菜单 → 宽限期内先不 trans（本地 handoff_pending）。
+    """转人工出口：回复已发 → 转人工提示 + 单选项菜单 → 宽限期内先不 trans。
 
-    只有宽限 <=0 时才立即 trans，保持旧行为。
+    只有宽限 <=0 时才立即 trans，保持旧行为（没有宽限就没有"可取消"，不发提示与菜单）。
     """
     _handoff(db, conv, row, reason, write_task)
-    _safe_send_menu(client, row)
     grace = _handoff_grace_seconds()
-    if grace <= 0:
-        _safe_trans_to_human(client, row.external_userid, row.open_kfid, row.msgid)
-        _mark_handoff(db, conv, now_cn())
+    if grace > 0:
+        _safe_send_handoff_prompt(client, row, grace)
+        if conv.handoff_at is None:
+            conv.handoff_at = now_cn()
+        if conv.status != HANDOFF_WAIT:
+            conv.status = HANDOFF_PENDING
+        db.commit()
+        logger.info(
+            "[kf] 转人工待入队 conv=%s grace=%ds（客户取消或到期再 trans）", conv.id, grace
+        )
         return
-    if conv.handoff_at is None:
-        conv.handoff_at = now_cn()
-    if conv.status != HANDOFF_WAIT:
-        conv.status = HANDOFF_PENDING
-    db.commit()
-    logger.info("[kf] 转人工待入队 conv=%s grace=%ds（客户点菜单或到期再 trans）", conv.id, grace)
+    _safe_trans_to_human(client, row.external_userid, row.open_kfid, row.msgid)
+    _mark_handoff(db, conv, now_cn())
 
 
 def _send_error_outcome(row: WeComKfInbound, exc: WeComKfError, action: str) -> str:
@@ -711,12 +778,20 @@ def _safe_send(client: WeComKfClient, row: WeComKfInbound, text: str) -> str:
         return _send_error_outcome(row, exc, "回复发送")
 
 
-def _safe_send_menu(client: WeComKfClient, row: WeComKfInbound) -> str:
-    """转人工前发那条可点菜单；发不出去不影响转人工本身。"""
+def _safe_send_handoff_prompt(client: WeComKfClient, row: WeComKfInbound, grace: int) -> str:
+    """转人工提示（静态秒数）+ 单选项菜单；发不出去不影响转人工本身。
+
+    提示文案是代码里的固定话术，仍过同一套输出校验（数字白名单只放行配置的秒数，
+    渠道校验拦 h5 专属入口）；校验不过就不发提示，但菜单照发——客户手里始终有一个出口。
+    """
+    prompt = HANDOFF_PROMPT.format(grace=grace)
+    invalid = _output_invalid_reason(prompt, {str(grace)})
+    if invalid:
+        logger.error("[kf] 转人工提示未通过输出校验 reason=%s msgid=%s", invalid, row.msgid)
+    else:
+        _safe_send(client, row, prompt)
     try:
-        client.send_menu(
-            row.external_userid, row.open_kfid, MENU_HEAD, MENU_ITEMS, MENU_TAIL
-        )
+        client.send_menu(row.external_userid, row.open_kfid, MENU_HEAD, MENU_ITEMS)
         return SEND_OK
     except WeComKfError as exc:
         return _send_error_outcome(row, exc, "菜单发送")
@@ -754,7 +829,7 @@ def promote_pending_handoffs(
 ) -> Dict[str, int]:
     """`handoff_pending` 超过宽限期 → 真正 trans 进人工队列。
 
-    宽限的意义是让客户来得及点「继续问AI」并当场收到开场白；到期仍未选，
+    宽限的意义是让客户来得及点「取消转人工」把会话留在 AI；到期仍未取消，
     就按原逻辑转人工（待接入池或指定接待人）。只改状态，不给客户发消息。
     """
     stats = {"promoted": 0, "skipped": 0, "failed": 0}
@@ -826,8 +901,8 @@ def reclaim_idle_handoffs(
     - `WECOM_KF_UNANSWERED_RECLAIM_SECONDS`（默认 900s）：转人工后**接待人员一条都没回**，
       从转人工那一刻起算，超过就交还 AI。客户在此期间发消息不会延长它——
       否则客户一句"在吗"就能把会话永久钉在没人接待的人工状态里；
-    - `WECOM_KF_AI_RECLAIM_SECONDS`（默认 7200s）：接待人员已经回过话（或客户主动点了
-      「等人工联系我」），按"最后一条互动"算，避免把还在对话的人工抢下线。
+    - `WECOM_KF_AI_RECLAIM_SECONDS`（默认 7200s）：接待人员已经回过话（或客户明确说要人工），
+      按"最后一条互动"算，避免把还在对话的人工抢下线。
     总开关仍是 `WECOM_KF_AI_RECLAIM_SECONDS <= 0` 时整体关闭。只改状态，不给客户发消息。
     """
     stats = {"reclaimed": 0, "skipped": 0, "failed": 0}
