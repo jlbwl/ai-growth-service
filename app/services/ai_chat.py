@@ -305,13 +305,11 @@ def answer_question(
     lead_turn = lead_capture.handle_turn(db, conv_id, channel, text, when)
     verdict = ai_guard.scan_input(text)
     history = recent_history(db, conv_id, channel)
-    # 寒暄短路：只在"首轮"（该会话还没有历史）时启用。
-    # 有上下文时"好的""是的"往往是在回应上一轮的追问，必须交给模型结合历史判断，
-    # 否则会答非所问。演示模式没有"助手"可扮演，仍回演示话术。
+    # 纯问候/致谢/确认：**不论有没有历史**都回固定软话术，不交给模型——
+    # 有历史时交给模型，它很容易顺着上下文编出"稍后会有专人联系您、发资料"这类
+    # 无依据的服务承诺（线上真实出现过），而这类话对外就是承诺。
     soft_reply = (
-        ai_guard.small_talk_reply(text)
-        if (mode == "live" and model is not None and not history)
-        else ""
+        ai_guard.small_talk_reply(text) if (mode == "live" and model is not None) else ""
     )
     if lead_turn.action != "none":
         # ---- 聊天内双确认留资：识别号码 / 同意 / 拒绝，都不检索知识库、不调模型 ----
@@ -384,7 +382,9 @@ def answer_question(
                 # 不许讲具体流程、不许出现数字（数字白名单为空，输出校验会整段拦截）。
                 user_prompt = (
                     "（本轮没有检索到知识条目：用户可能只是在回应上一轮对话。"
-                    "请结合历史简短回应，不要讲具体流程细节，不要出现任何数字。）\n\n" + user_prompt
+                    "请结合历史简短回应，不要讲具体流程细节，不要出现任何数字。"
+                    "严禁承诺专人联系、发送资料、代办流程、保证审核通过或下款，"
+                    "也不要描述我们这边会做什么。）\n\n" + user_prompt
                 )
             # 只有真正发起模型调用才记录模型名：拦截/兜底的行 model 为空，便于统计"实际调用量"
             model_name = getattr(model, "name", "") or settings.llm_model

@@ -380,28 +380,22 @@ def test_first_turn_small_talk_still_short_circuits(client, db_session, live_llm
     assert _traces(db_session)[-1].guard_stage == "small_talk"
 
 
-def test_short_confirm_with_history_goes_to_model(client, db_session, live_llm) -> None:
-    """有上下文时"好的"必须交给模型，并携带按时间正序的历史（user/assistant 交替）。"""
+def test_short_confirm_uses_fixed_reply_even_with_history(client, db_session, live_llm) -> None:
+    """纯问候/确认**不论有无历史**都走固定话术：不给模型编"专人联系/发资料"的机会。"""
     stub = StubModel(answer="那就先在用户端注册，注册完再交单就行哈。")
     override_chat_model(stub)
     try:
         first = _post(client, "怎么注册入驻").json()["data"]
         conv_id = first["conversationId"]
-        assert first["handoff"] is False
-
         second = _post(client, "好的", conversation_id=conv_id).json()["data"]
     finally:
         clear_chat_model()
 
     assert second["handoff"] is False
-    assert second["reply"] == stub.answer
-    # 第二次调用才带历史：第一条是上一轮的问，第二条是上一轮的答
-    assert len(stub.calls) == 2
-    history = stub.calls[1][2]
-    assert [role for role, _ in history] == ["user", "assistant"]
-    assert history[0][1] == "怎么注册入驻"
-    assert history[1][1] == first["reply"]
-    assert _traces(db_session)[-1].guard_stage == "ok"
+    assert second["reply"] == ai_guard.SMALL_TALK_ACK
+    # 只有第一轮（业务问题）调过模型；"好的"没有再进模型，也就拿不到历史
+    assert len(stub.calls) == 1
+    assert _traces(db_session)[-1].guard_stage == "small_talk"
 
 
 def test_history_is_capped_and_ordered(db_session, live_llm) -> None:
@@ -621,3 +615,40 @@ def test_llm_client_reports_history_and_caps_retries() -> None:
     with pytest.raises(LLMError):
         client2.complete("SYS", "本轮问题")
     assert len(attempts) == 3
+
+
+# ---------------------------------------------------------------- 服务承诺拦截
+def test_service_promise_answer_is_replaced(client, db_session, live_llm) -> None:
+    """模型顺着上下文编出"专人联系/发资料/带你走流程"时，整段替换为兜底话术。"""
+    stub = StubModel(answer="好的哈～稍后会有专人联系您，发入驻资料并帮您一步步走流程！")
+    override_chat_model(stub)
+    try:
+        data = _post(client, "怎么注册入驻").json()["data"]
+    finally:
+        clear_chat_model()
+
+    assert data["reply"] == ai_guard.FALLBACK_REPLY
+    assert data["handoff"] is True
+    assert "专人" not in data["reply"]
+    assert "发入驻资料" not in data["reply"]
+    assert db_session.query(HumanTask).count() == 1
+
+
+def test_service_promise_blocked_on_continuation_path(client, db_session, live_llm, monkeypatch) -> None:
+    """无知识条目的续聊路径同样受约束（这条路径最容易被历史带出承诺）。"""
+    from app.services import ai_chat as ai_chat_module
+
+    monkeypatch.setattr(ai_chat_module.kb, "rank", lambda *args, **kwargs: [])
+    stub = StubModel(answer="放心，我帮你走完流程，保证通过。")
+    override_chat_model(stub)
+    try:
+        first = _post(client, "怎么注册入驻").json()["data"]
+        data = _post(client, "你帮我梳理啊", conversation_id=first["conversationId"]).json()["data"]
+    finally:
+        clear_chat_model()
+
+    assert data["reply"] == ai_guard.FALLBACK_REPLY
+    assert "保证通过" not in data["reply"]
+    # 兜底话术本身也不得反向承诺
+    for word in ("专人", "保证", "一定", "发资料"):
+        assert word not in ai_guard.FALLBACK_REPLY
