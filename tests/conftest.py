@@ -22,6 +22,10 @@ os.environ.pop("PHONE_HASH_KEY_ID", None)
 os.environ["PROMO_INTERNAL_KEYS"] = '{"test-2026a":"secret-a"}'
 os.environ["PROMO_INTERNAL_KEY_ID"] = "test-2026a"
 os.environ["PROMO_BASE_URL"] = "http://127.0.0.1:9"
+# 入站（promo → growth）密钥：与出站分开，测试里固定一份
+os.environ["GROWTH_INTERNAL_KEYS"] = '{"promo-test":"promo-secret"}'
+os.environ["GROWTH_INTERNAL_KEY_ID"] = "promo-test"
+os.environ["GROWTH_INTERNAL_API_ENABLED"] = "true"
 os.environ["WECOM_MODE"] = "none"
 os.environ["WECOM_TOKEN"] = ""
 os.environ["WECOM_AES_KEY"] = ""
@@ -66,11 +70,16 @@ def _clean_tables(_prepare_db: None) -> Generator[None, None, None]:
         Conversation,
         HumanTask,
         InboundEvent,
+        InternalNonce,
+        KbEntryRecord,
+        KbVersion,
+        KbVersionEntry,
         Lead,
         Message,
         OutboxEvent,
         PullCursor,
     )
+    from app.services.kb_store import clear_published_cache
 
     session = dbs.get_session_factory()()
     try:
@@ -83,11 +92,16 @@ def _clean_tables(_prepare_db: None) -> Generator[None, None, None]:
             OutboxEvent,
             PullCursor,
             InboundEvent,
+            InternalNonce,
+            KbVersionEntry,
+            KbVersion,
+            KbEntryRecord,
         ):
             session.query(model).delete()
         session.commit()
     finally:
         session.close()
+    clear_published_cache()
     yield
 
 
@@ -288,3 +302,31 @@ def _real_client(base_url: str, timeout_ms: int = 300) -> Any:
     # max_retries=0：快速失败场景下不必真的等退避，但错误分类逻辑完全一样
     return PromoClient(base_url=base_url, keys={"t-2026a": "secret-a"}, key_id="t-2026a",
                        timeout_ms=timeout_ms, max_retries=0)
+
+
+def sign_internal(
+    method: str,
+    path: str,
+    query: str = "",
+    body: bytes = b"",
+    key_id: str = "promo-test",
+    secret: str = "promo-secret",
+    timestamp: int | None = None,
+    nonce: str | None = None,
+) -> Dict[str, str]:
+    """构造 promo → growth 的 HMAC 头（与 promo 侧 hmac.ts 同算法）。"""
+    import time
+    import uuid as uuidlib
+
+    from app.core.internal_auth import build_canonical, sign
+
+    ts = str(timestamp if timestamp is not None else int(time.time()))
+    nc = nonce or uuidlib.uuid4().hex
+    canonical = build_canonical(method, path, query, ts, nc, body)
+    return {
+        "X-Jlb-Key-Id": key_id,
+        "X-Jlb-Timestamp": ts,
+        "X-Jlb-Nonce": nc,
+        "X-Jlb-Signature": sign(secret, canonical),
+        "Content-Type": "application/json",
+    }

@@ -29,7 +29,7 @@ from app.core.config import get_settings
 from app.core.errors import InvalidPayload, RateLimited
 from app.core.logging import get_logger, mask_phone
 from app.db.models import AiTrace, Conversation, HumanTask, Message
-from app.services import ai_guard, kb
+from app.services import ai_guard, kb, kb_store
 from app.services.llm_client import (
     SYSTEM_PROMPT,
     ChatModel,
@@ -187,7 +187,7 @@ def answer_question(
     started = time.monotonic()
     trace_id = new_id("tr")
     when = now_cn()
-    kb_data = kb.load_kb()
+    kb_data = kb_store.load_published(db)
     question_redacted = redact_user_text(text, limit=200)
 
     reply = ""
@@ -264,6 +264,7 @@ def answer_question(
             message_id=inbound.id,
             question_redacted=question_redacted,
             kb_ids=kb_ids,
+            kb_version=kb_data.version,
             top_score=top_score,
             guard_stage=stage,
             blocked_reason=reason,

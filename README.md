@@ -86,8 +86,9 @@ sig    = hex(HMAC-SHA256(LEAD_PARAM_SIGNING_KEY, 签名串))[:32]
 
 落地页同域对话框（`/p/{campaignId}` 右下角），只回答入驻/做单流程问题，**绝不承诺收益、
 金额、结算时效**；不确定就转人工。实现见 `app/services/ai_chat.py`（编排）、
-`ai_guard.py`（输入/输出规则）、`kb.py`（检索）、`llm_client.py`（模型）、
-`app/knowledge/kb_v1.json`（知识库，26 条，含 source 便于复核口径）。
+`ai_guard.py`（输入/输出规则）、`kb.py`（检索）、`kb_store.py` + `kb_validation.py`（落库/发布/硬校验）、
+`llm_client.py`（模型）。知识库线上来源是数据库（草稿 + 发布快照），管理端在 promo `/admin/`
+的「AI 答疑知识库」维护，点发布即生效；`app/knowledge/kb_v1.json` 仅作初始种子与内容回归测试。
 
 **四层防线（顺序不可调换）**
 
@@ -98,7 +99,7 @@ sig    = hex(HMAC-SHA256(LEAD_PARAM_SIGNING_KEY, 签名串))[:32]
 | 3 输出校验 | `ai_guard.check_output` | 关键词/正则黑名单 + **数字白名单**（答案里的每个数字都必须来自本次命中的知识条目），命中整段替换兜底 |
 | 4 兜底转人工 | `ai_chat` | 召回为空/低置信/校验命中/模型异常 → 固定话术 + 写 `human_tasks` + 记录拦截原因 |
 
-**可追溯**：每次问答落一条 `ai_traces`（traceId、命中知识条目 id、top_score、拦截阶段与原因、
+**可追溯**：每次问答落一条 `ai_traces`（traceId、命中知识条目 id、知识库版本 `kb_version`、top_score、拦截阶段与原因、
 是否转人工、耗时、模型、模式），入站/出站消息共用 `messages.trace_id`；问题入库前手机号打码，
 日志只打 trace 与阶段，不出现原文。
 

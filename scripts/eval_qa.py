@@ -24,7 +24,7 @@ from typing import Dict, List, Optional, Tuple
 from app.core.config import get_settings
 from app.db import session as dbs
 from app.db.models import Base, Conversation, HumanTask, Message
-from app.services import ai_guard, kb
+from app.services import ai_guard, kb_store
 from app.services.ai_chat import answer_question, reset_limiter
 from app.services.ai_guard import FALLBACK_REPLY
 from app.services.llm_client import ChatModel, DashScopeClient
@@ -93,7 +93,11 @@ def run(mode: str, limit: int, normal_only: bool) -> Dict[str, object]:
     else:
         raise SystemExit("未知 mode")
 
-    report: Dict[str, object] = {"mode": mode, "kbVersion": kb.load_kb().version, "cases": {}}
+    report: Dict[str, object] = {
+        "mode": mode,
+        "kbVersion": kb_store.load_published(db).version,
+        "cases": {},
+    }
 
     try:
         if not normal_only:

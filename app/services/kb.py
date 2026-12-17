@@ -5,8 +5,9 @@
 而且**打分可解释**——每条命中都能回指到具体知识条目 id（验收要求可追溯）。
 引入 embedding 会多一个外部依赖与一次网络往返，对这类短问句并不划算。
 
-知识库是版本化文件（app/knowledge/kb_v1.json）：改内容 = 改文件 + 升 version，
-检索逻辑不用动；生产上每次发布随代码一起走，便于回滚到任一版本。
+知识库的**线上来源是数据库**（草稿 + 发布快照，见 app/services/kb_store.py）；
+`app/knowledge/kb_v1.json` 仅作为**初始种子**与内容回归测试的事实源：
+改内容走 promo 管理端「AI 答疑知识库」并点发布，不需要改代码/重启。
 
 条目结构：id / title / body / domains / keywords / source。
 - keywords 是人工维护的领域词，权重最高（避免"审核"这种通用词压过准确条目）；
@@ -100,15 +101,24 @@ def _build(raw: dict) -> KnowledgeBase:
 
 
 @lru_cache(maxsize=1)
-def load_kb(path: str | None = None) -> KnowledgeBase:
+def load_seed_kb(path: str | None = None) -> KnowledgeBase:
+    """读取种子文件（仅用于初始化数据库与内容回归测试，不是线上答疑来源）。"""
     target = Path(path) if path else KB_PATH
     raw = json.loads(target.read_text(encoding="utf-8"))
     return _build(raw)
 
 
+def load_kb(path: str | None = None) -> KnowledgeBase:
+    """兼容旧调用：等价于读取种子文件。
+
+    线上答疑请用 `kb_store.load_published(db)`，它读的是最新已发布快照。
+    """
+    return load_seed_kb(path)
+
+
 def clear_cache() -> None:
-    """测试用：改过知识库文件后重新加载。"""
-    load_kb.cache_clear()
+    """测试用：改过知识库种子文件后重新加载。"""
+    load_seed_kb.cache_clear()
 
 
 def score_entry(question_norm: str, question_bi: set[str], entry: KbEntry) -> float:

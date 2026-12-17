@@ -177,6 +177,82 @@ class InboundEvent(Base):
     received_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow)
 
 
+class KbEntryRecord(Base):
+    """知识库草稿条目（管理端可编辑；未发布前不影响线上答疑）。
+
+    `kb_versions` / `kb_version_entries` 保存不可变快照：答疑只读最新已发布快照，
+    因此「保存草稿」与「点发布生效」是两个明确分离的动作；历史的每一版都能回看内容。
+    """
+
+    __tablename__ = "kb_entries"
+
+    id: Mapped[str] = mapped_column(String(48), primary_key=True)
+    title: Mapped[str] = mapped_column(String(120), nullable=False, default="")
+    body: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    domains: Mapped[Optional[Any]] = mapped_column(JSON, nullable=True)
+    keywords: Mapped[Optional[Any]] = mapped_column(JSON, nullable=True)
+    source: Mapped[str] = mapped_column(String(200), nullable=False, default="")
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    updated_by: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow, onupdate=utcnow)
+
+
+class KbVersion(Base):
+    """已发布的知识库版本（版本号形如 kb-YYYY-MM-DD.N，只增不改）。
+
+    主键用自增 `seq` 而不是版本号：判断"最新一版"必须依赖单调序号，
+    按字符串排序在 `.10` 与 `.2` 之间会出错，按时间排序又会被时钟回拨影响。
+    """
+
+    __tablename__ = "kb_versions"
+
+    seq: Mapped[int] = mapped_column(
+        BigInteger().with_variant(Integer, "sqlite"), primary_key=True, autoincrement=True
+    )
+    version: Mapped[str] = mapped_column(String(32), nullable=False, unique=True, index=True)
+    entry_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    note: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    published_by: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    published_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow)
+
+
+class KbVersionEntry(Base):
+    """版本快照里的单条知识（含 enabled：历史版本完整可回看）。"""
+
+    __tablename__ = "kb_version_entries"
+    __table_args__ = (
+        UniqueConstraint("version", "entry_id", name="uniq_kb_version_entry"),
+    )
+
+    id: Mapped[int] = mapped_column(
+        BigInteger().with_variant(Integer, "sqlite"), primary_key=True, autoincrement=True
+    )
+    version: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    entry_id: Mapped[str] = mapped_column(String(48), nullable=False)
+    title: Mapped[str] = mapped_column(String(120), nullable=False, default="")
+    body: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    domains: Mapped[Optional[Any]] = mapped_column(JSON, nullable=True)
+    keywords: Mapped[Optional[Any]] = mapped_column(JSON, nullable=True)
+    source: Mapped[str] = mapped_column(String(200), nullable=False, default="")
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    position: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+
+
+class InternalNonce(Base):
+    """入站 internal 调用的 nonce 去重（跨进程）。
+
+    与 promo 侧的 Redis SETNX 等价：服务间鉴权必须挡住 600s 内的重放，
+    而 growth 无 Redis，用数据库唯一键实现，过期行顺手清理。
+    """
+
+    __tablename__ = "internal_nonces"
+
+    key_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    nonce: Mapped[str] = mapped_column(String(64), primary_key=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, index=True)
+
+
 class AiTrace(Base):
     """一次 AI 问答的可追溯记录（问题、命中知识条目、校验结果、是否转人工、耗时、模型）。
 
@@ -193,6 +269,8 @@ class AiTrace(Base):
     question_redacted: Mapped[str] = mapped_column(Text, nullable=False, default="")
     # 命中/引用的知识条目 id，按分数排序；空数组表示未召回
     kb_ids: Mapped[Optional[Any]] = mapped_column(JSON, nullable=True)
+    # 本次回答依据的知识库版本（kb-YYYY-MM-DD.N）；配合版本快照可追溯任意一天的答案口径
+    kb_version: Mapped[str] = mapped_column(String(32), nullable=False, default="")
     top_score: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     # ok / demo / input_blocked / no_recall / low_confidence / output_invalid / llm_error
     guard_stage: Mapped[str] = mapped_column(String(24), nullable=False, default="ok")

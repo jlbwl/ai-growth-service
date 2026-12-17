@@ -10,11 +10,14 @@ from typing import Any, Dict
 
 
 class AppError(Exception):
-    def __init__(self, message: str, code: int = 6500, status_code: int = 400) -> None:
+    def __init__(
+        self, message: str, code: int = 6500, status_code: int = 400, data: Any = None
+    ) -> None:
         super().__init__(message)
         self.message = message
         self.code = code
         self.status_code = status_code
+        self.data = data
 
 
 class InvalidPayload(AppError):

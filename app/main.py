@@ -7,19 +7,39 @@
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, AsyncIterator
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from app.api import chat, health, leads, wecom
+from app.api import chat, health, internal_kb, leads, wecom
 from app.core.config import get_settings
 from app.core.errors import AppError, envelope
-from app.core.logging import configure_logging
+from app.core.logging import configure_logging, get_logger
 
 BASE_DIR = Path(__file__).resolve().parent
+logger = get_logger(__name__)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    """启动时把知识库种子灌入空库；失败只告警，不阻断服务启动。
+
+    迁移刚建表后第一次启动会执行一次；之后是三条存在性查询，开销可忽略。
+    失败（如迁移未跑）时答疑会在首次读取时再兜底重试，避免因种子问题整站起不来。
+    """
+    from app.db.session import get_session_factory
+    from app.services.kb_store import ensure_kb_seeded
+
+    try:
+        with get_session_factory()() as db:
+            ensure_kb_seeded(db)
+    except Exception as exc:  # noqa: BLE001 - 启动期不因种子失败阻断主链路
+        logger.warning("[kb] 启动种子检查失败：%s", type(exc).__name__)
+    yield
 
 
 def create_app() -> FastAPI:
@@ -29,6 +49,7 @@ def create_app() -> FastAPI:
     app = FastAPI(
         title="AI 智能获客引流系统",
         version="0.1.0",
+        lifespan=lifespan,
         # root_path 不在这里传：Nginx 已用 proxy_pass 剥掉 /growth-api 前缀，
         # 反代前缀由 ASGI 服务器处理（systemd 的 --root-path ${ROOT_PATH}）。
         # 实测 FastAPI(root_path=...) 在 starlette 1.x 下会让 app.mount 的子路由 404。
@@ -40,11 +61,12 @@ def create_app() -> FastAPI:
     app.include_router(leads.router)
     app.include_router(wecom.router)
     app.include_router(chat.router)
+    app.include_router(internal_kb.router)
     app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="static")
 
     @app.exception_handler(AppError)
     async def handle_app_error(_request: Request, exc: AppError) -> JSONResponse:  # noqa: ANN001
-        return JSONResponse(envelope(exc.code, exc.message, None), status_code=exc.status_code)
+        return JSONResponse(envelope(exc.code, exc.message, exc.data), status_code=exc.status_code)
 
     @app.exception_handler(Exception)
     async def handle_unexpected(_request: Request, exc: Exception) -> JSONResponse:  # noqa: ANN001

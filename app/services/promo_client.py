@@ -121,7 +121,9 @@ class PromoClient:
             attempt += 1
             headers = self._headers(method, path, query, body)
             try:
-                with httpx.Client(timeout=self.timeout, transport=self._transport) as client:
+                with httpx.Client(
+                    timeout=self.timeout, transport=self._transport, trust_env=False
+                ) as client:
                     resp = client.request(method, url, content=body, headers=headers)
             except httpx.HTTPError as exc:  # 网络层：可重试
                 last_error = PromoError(f"请求 promo 失败：{type(exc).__name__}", retryable=True)

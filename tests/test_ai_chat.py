@@ -52,6 +52,7 @@ def test_demo_mode_does_not_fabricate(client, db_session) -> None:
     assert traces[0].guard_stage == "demo"
     assert traces[0].mode == "demo"
     assert traces[0].handoff is True
+    assert traces[0].kb_version.startswith("kb-")
 
     # 入站 + 出站两条消息，共用 traceId
     messages = list(db_session.execute(select(Message)).scalars())

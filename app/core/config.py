@@ -10,6 +10,22 @@ from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
+def _parse_key_map(raw_value: str) -> Dict[str, str]:
+    """解析 `{"keyId":"secret"}`；容忍外层单/双引号（运维 `source .env` 场景）。"""
+    raw = (raw_value or "").strip()
+    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in "'\"":
+        raw = raw[1:-1]
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    return {str(k): str(v) for k, v in parsed.items() if isinstance(v, str) and v}
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
@@ -24,6 +40,14 @@ class Settings(BaseSettings):
     promo_internal_keys: str = Field("{}", alias="PROMO_INTERNAL_KEYS")
     promo_internal_key_id: str = Field("", alias="PROMO_INTERNAL_KEY_ID")
     promo_enable_events_pull: bool = Field(False, alias="PROMO_ENABLE_EVENTS_PULL")
+
+    # promo → growth 的入站 internal 调用（知识库维护）：与出站密钥**分开**配置，
+    # 单向泄露不会同时拿到两个方向；keyId 形如 promo-2026a。
+    growth_internal_keys: str = Field("{}", alias="GROWTH_INTERNAL_KEYS")
+    growth_internal_key_id: str = Field("", alias="GROWTH_INTERNAL_KEY_ID")
+    growth_internal_api_enabled: bool = Field(True, alias="GROWTH_INTERNAL_API_ENABLED")
+    # 只接受本机回环直连（与 promo 的 loopbackOnly 对齐）：公网/反代请求一律 401
+    growth_internal_loopback_only: bool = Field(True, alias="GROWTH_INTERNAL_LOOPBACK_ONLY")
 
     wecom_mode: str = Field("none", alias="WECOM_MODE")
     wecom_corp_id: str = Field("", alias="WECOM_CORP_ID")
@@ -72,19 +96,13 @@ class Settings(BaseSettings):
 
     @property
     def internal_keys(self) -> Dict[str, str]:
-        """解析多 key 配置；容忍外层单引号（运维 `source .env` 场景）。"""
-        raw = (self.promo_internal_keys or "").strip()
-        if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in "'\"":
-            raw = raw[1:-1]
-        if not raw:
-            return {}
-        try:
-            parsed = json.loads(raw)
-        except json.JSONDecodeError:
-            return {}
-        if not isinstance(parsed, dict):
-            return {}
-        return {str(k): str(v) for k, v in parsed.items() if isinstance(v, str) and v}
+        """出站（growth → promo）密钥。"""
+        return _parse_key_map(self.promo_internal_keys)
+
+    @property
+    def inbound_internal_keys(self) -> Dict[str, str]:
+        """入站（promo → growth）密钥；与出站分开配置。"""
+        return _parse_key_map(self.growth_internal_keys)
 
     @property
     def active_internal_key(self) -> Optional[tuple]:

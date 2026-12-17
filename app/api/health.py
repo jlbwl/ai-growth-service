@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
+from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.core.errors import envelope
-from app.db.session import ping_db
-from app.services import kb
+from app.db.session import get_db, ping_db
+from app.services import kb, kb_store
 
 router = APIRouter(tags=["health"])
 
@@ -18,10 +19,16 @@ def live() -> dict:
 
 
 @router.get("/health")
-def health() -> dict:
+def health(db: Session = Depends(get_db)) -> dict:
     settings = get_settings()
     db_ok = ping_db()
-    kb_data = kb.load_kb()
+    if db_ok:
+        try:
+            kb_data = kb_store.load_published(db)
+        except Exception:  # noqa: BLE001 - 健康检查不能因知识库读取失败而 500
+            kb_data = kb.load_seed_kb()
+    else:
+        kb_data = kb.load_seed_kb()
     data = {
         "ready": db_ok,
         "degraded": not db_ok,
