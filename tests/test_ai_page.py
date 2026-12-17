@@ -94,3 +94,41 @@ def test_chat_js_handles_visual_viewport_and_escape(client) -> None:
     assert "visualViewport" in js
     assert "--kb-inset" in js
     assert "Escape" in js
+
+
+def test_narrow_screen_uses_opaque_fullscreen_sheet(client) -> None:
+    """窄屏对话必须是铺满视口的不透明 sheet，不能是压在白底表单上的浮层卡片。
+
+    回归背景：手机上面板（右下角浮层）与留资卡片同为白底、都带圆角和阴影，
+    叠在一起后底层表单从面板四周的缝里透出来，两层内容糊成一片。
+    """
+    css = client.get("/static/style.css").text
+    # sheet 关键词只能出现在窄屏媒体查询里，桌面端必须维持浮层
+    mobile = css.split("@media (max-width: 480px)", 1)
+    assert len(mobile) == 2, "窄屏媒体查询不见了"
+    sheet = mobile[1]
+
+    assert "height: 100dvh" in sheet, "sheet 必须始终铺满视口（键盘态也不留缝）"
+    assert "border-radius: 0" in sheet
+    assert "box-shadow: none" in sheet
+    assert "top: 0" in sheet and "left: 0" in sheet and "right: 0" in sheet
+    assert "var(--kb-inset, 0px)" in sheet, "输入行要靠 padding 抬到键盘之上"
+
+    # 打开时锁住底层滚动
+    assert "body.chat-open" in css
+    assert "overflow: hidden" in css
+
+    # 桌面端（媒体查询之外）仍是浮层：有圆角、有阴影、有宽度上限
+    base = mobile[0]
+    assert "border-radius: 16px" in base
+    assert "box-shadow: 0 12px 32px" in base
+    assert "width: min(92vw, 360px)" in base
+
+
+def test_chat_js_switches_modal_semantics_for_sheet(client) -> None:
+    """sheet 盖住整页 => 等同模态：aria-modal 跟着断点切、锁 body 滚动、Tab 不外逃。"""
+    js = client.get("/static/chat.js").text
+    assert "matchMedia('(max-width: 480px)')" in js
+    assert "aria-modal" in js
+    assert "chat-open" in js
+    assert "trapFocus" in js

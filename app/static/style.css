@@ -147,14 +147,40 @@ body.kb-open .ai-chat-note { display: none; }
   .ai-chat-note { display: none; }
 }
 
+/* 窄屏：对话改为不透明全屏 sheet。
+   原来是右下角的浮层卡片，压在同为白底的留资卡片上：两层内容从卡片四周的缝隙里
+   互相透出（截图中表单文案就夹在面板底边与悬浮按钮之间），既看不清也点不准。
+   全屏 sheet 的取舍：牺牲"边填边看对话"，换来对话内容 100% 不被打断；
+   桌面端维持右下角浮层不变（那里有足够横向空间并排显示）。 */
 @media (max-width: 480px) {
+  /* 打开对话时锁住底层滚动，避免 sheet 后面的表单跟着滚（iOS 上只 overflow 不够，
+     html 一起锁；sheet 本身不透明，视觉上也不会再透出底层内容） */
+  html:has(body.chat-open),
+  body.chat-open { overflow: hidden; }
+
   .ai-chat-panel {
-    --panel-bottom: calc(70px + env(safe-area-inset-bottom));
-    left: max(8px, env(safe-area-inset-left));
-    right: max(8px, env(safe-area-inset-right));
+    top: 0;
+    bottom: auto;
+    left: 0;
+    right: 0;
     width: auto;
-    height: min(68dvh, 560px);
+    /* 始终铺满：键盘区域也被 sheet 盖住，键盘动画的中间态不会露出底层表单；
+       输入行靠 padding-bottom 抬到键盘上沿之上 */
+    height: 100dvh;
+    max-height: none;
+    border-radius: 0;
+    box-shadow: none;
+    z-index: 30;
+    padding:
+      calc(env(safe-area-inset-top) + 12px)
+      max(14px, env(safe-area-inset-right))
+      calc(12px + env(safe-area-inset-bottom))
+      max(14px, env(safe-area-inset-left));
   }
+  /* 键盘弹出时 Home 指示条已被键盘挡住，只留 --kb-inset，省下的高度还给对话区 */
+  body.kb-open .ai-chat-panel { padding-bottom: calc(12px + var(--kb-inset, 0px)); }
+  /* 顶部关闭入口：标题栏随内容常驻，关闭键 44×44 固定在右上 */
+  .ai-chat-head { align-items: center; }
   .ai-chat-toggle {
     right: calc(12px + env(safe-area-inset-right));
     bottom: calc(12px + env(safe-area-inset-bottom));

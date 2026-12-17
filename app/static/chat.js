@@ -65,6 +65,21 @@
     scrollToBottom();
   }
 
+  // 窄屏是全屏 sheet（遮挡整页，等同模态）；桌面是右下角非模态浮层。
+  // 判定交给 CSS 媒体查询，JS 只跟着切换语义，两边不会各写一套断点。
+  var sheetQuery = window.matchMedia('(max-width: 480px)');
+
+  function isSheetMode() {
+    return sheetQuery.matches;
+  }
+
+  function syncModalSemantics() {
+    var modal = !panel.hidden && isSheetMode();
+    panel.setAttribute('aria-modal', modal ? 'true' : 'false');
+    // sheet 盖住整页，底层滚动必须锁死；浮层模式保持页面可滚
+    document.body.classList.toggle('chat-open', modal);
+  }
+
   function openPanel() {
     panel.hidden = false;
     toggle.setAttribute('aria-expanded', 'true');
@@ -73,7 +88,9 @@
       addBubble(greeting, 'bot');
       greeted = true;
     }
-    input.focus();
+    syncModalSemantics();
+    // 全屏 sheet 不自动聚焦：一打开就弹键盘会把半个 sheet 顶掉，反而更难看清对话
+    if (!isSheetMode()) input.focus();
   }
 
   function closePanel() {
@@ -81,8 +98,27 @@
     panel.hidden = true;
     toggle.setAttribute('aria-expanded', 'false');
     toggle.classList.remove('is-open');
+    syncModalSemantics();
     // 关闭后焦点回到触发按钮，键盘用户不会掉到文档开头
     toggle.focus();
+  }
+
+  // sheet 模式下把 Tab 关在对话框里，否则焦点会跑到被遮住的表单上
+  function trapFocus(event) {
+    if (event.key !== 'Tab' || panel.hidden || !isSheetMode()) return;
+    var items = panel.querySelectorAll(
+      'button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])'
+    );
+    if (!items.length) return;
+    var first = items[0];
+    var last = items[items.length - 1];
+    if (event.shiftKey && document.activeElement === first) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault();
+      first.focus();
+    }
   }
 
   // 软键盘遮挡：iOS/Android 的键盘只缩 visualViewport，不改 vh，
@@ -169,8 +205,15 @@
     if (event.key === 'Escape' && !panel.hidden) {
       event.preventDefault();
       closePanel();
+      return;
     }
+    trapFocus(event);
   });
+
+  // 跨断点时（转屏、平板分屏）同步 sheet/浮层语义
+  if (sheetQuery.addEventListener) {
+    sheetQuery.addEventListener('change', syncModalSemantics);
+  }
 
   if (window.visualViewport) {
     window.visualViewport.addEventListener('resize', syncKeyboardInset);
