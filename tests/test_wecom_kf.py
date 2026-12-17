@@ -13,7 +13,7 @@ import pytest
 
 from app.core.wecom_crypto import WeComCrypto, WeComCryptoError
 from app.db import wecom_models  # noqa: F401  确保建表时收录 kf 两张表
-from app.db.models import Conversation, HumanTask, Message
+from app.db.models import AiTrace, Conversation, HumanTask, Message
 from app.db.session import get_session_factory
 from app.services import wecom_kf_flow
 from tests.conftest import StubModel, sign_internal
@@ -154,8 +154,16 @@ def _text_item(msgid: str, content: str) -> dict:
     }
 
 
-def _image_item(msgid: str) -> dict:
-    return {
+def _enter_session_item(msgid: str, with_ids: bool = True) -> dict:
+    event = {"event_type": "enter_session"}
+    if with_ids:
+        event["open_kfid"] = OPEN_KFID
+        event["external_userid"] = EXTERNAL
+    # 文档：事件消息顶层不返回 open_kfid / external_userid，origin 固定为 4
+    return {"msgid": msgid, "send_time": 1700000000, "origin": 4, "msgtype": "event", "event": event}
+
+
+def _image_item(msgid: str) -> dict:    return {
         "msgid": msgid,
         "open_kfid": OPEN_KFID,
         "external_userid": EXTERNAL,
@@ -342,6 +350,69 @@ def test_non_text_message_goes_to_human_without_ai(client, kf_settings, kf_stub)
 
 
 # ---------------------------------------------------------------- 会话状态守卫
+def test_enter_session_event_sends_greeting(client, kf_settings, kf_stub) -> None:
+    """事件 origin=4，但 enter_session 必须能发欢迎语：事件判断要在 origin 之前。"""
+    resp = _post_event(client, kf_stub, [_enter_session_item("kf-ev-1")])
+    assert resp.status_code == 200
+
+    session = get_session_factory()()
+    try:
+        row = session.get(wecom_models.WeComKfInbound, "kf-ev-1")
+        assert row is not None and row.status == "done"
+        # 客户标识从 event 子对象里取，否则建不出会话
+        assert row.open_kfid == OPEN_KFID and row.external_userid == EXTERNAL
+        conv = session.get(Conversation, wecom_kf_flow.conversation_id(OPEN_KFID, EXTERNAL))
+        assert conv is not None
+    finally:
+        session.close()
+
+    assert len(kf_stub.sent) == 1
+    assert kf_stub.trans == []
+
+
+def test_event_without_ids_does_not_create_conversation(client, kf_settings, kf_stub) -> None:
+    resp = _post_event(client, kf_stub, [_enter_session_item("kf-ev-2", with_ids=False)])
+    assert resp.status_code == 200
+
+    session = get_session_factory()()
+    try:
+        row = session.get(wecom_models.WeComKfInbound, "kf-ev-2")
+        assert row is not None and row.status == "skipped"
+        assert row.error == "missing_ids"
+        assert session.query(Conversation).count() == 0
+    finally:
+        session.close()
+
+    assert kf_stub.sent == []
+
+
+def test_handoff_keyword_creates_task_and_transfers(
+    client, kf_settings, kf_stub, monkeypatch, live_llm
+) -> None:
+    """「转人工」命中关键词：回复仍用知识库答案，但同时落 human_tasks 并转人工。"""
+    model = StubModel(answer=INNER_TEXT_ANSWER)
+    monkeypatch.setattr(wecom_kf_flow, "get_chat_model", lambda: model)
+
+    resp = _post_event(client, kf_stub, [_text_item("kf-msg-20", "我要转人工")])
+    assert resp.status_code == 200
+    assert kf_stub.sent == [(EXTERNAL, OPEN_KFID, INNER_TEXT_ANSWER)]
+
+    session = get_session_factory()()
+    try:
+        tasks = session.query(HumanTask).all()
+        assert len(tasks) == 1 and tasks[0].status == "pending"
+        conv = session.get(Conversation, wecom_kf_flow.conversation_id(OPEN_KFID, EXTERNAL))
+        assert conv is not None and conv.status == "handoff"
+        trace = session.query(AiTrace).order_by(AiTrace.created_at.desc()).first()
+        assert trace is not None and trace.handoff is True
+        assert str(trace.blocked_reason).startswith("handoff_keyword:")
+    finally:
+        session.close()
+
+    # 未配置接待人 → 转待接入池（state=2）
+    assert kf_stub.trans == [(EXTERNAL, OPEN_KFID, 2, "")]
+
+
 def test_service_state_human_records_but_never_replies(client, kf_settings, kf_stub) -> None:
     # 官方 94669：3 = 由人工接待（send_msg 会被拒）
     kf_stub.state = 3

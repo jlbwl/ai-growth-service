@@ -56,6 +56,18 @@ QUICK_QUESTIONS = (
 GREETING_LIVE = "你好，我是入驻流程答疑助手。可以问我注册、交单、收单、驳回、材料、审核进度这些流程问题。"
 GREETING_DEMO = "AI 答疑暂未开启，暂时无法回答流程问题；你可以直接留下手机号，我们会安排人工联系你。"
 
+# 转人工意图：命中即视为需要人工介入（仍用知识库文案回复，但同时落 human_tasks 并转企微人工）
+# 只收"明确要人"的词，避免"退款流程是什么"这类流程问答被误判——那几个词只在无召回时自然兜底。
+HANDOFF_KEYWORDS = (
+    "转人工",
+    "人工客服",
+    "找人工",
+    "我要人工",
+    "投诉",
+    "退款",
+    "找你们负责人",
+)
+
 _CN_MOBILE = re.compile(r"1[3-9]\d{9}")
 
 
@@ -269,6 +281,13 @@ def answer_question(
                     handoff = True
 
     latency_ms = int((time.monotonic() - started) * 1000)
+
+    # ---- 转人工意图：回复不变（仍用本次知识库答案），但标记 handoff 交人工 ----
+    if not handoff:
+        matched = next((word for word in HANDOFF_KEYWORDS if word in text), "")
+        if matched:
+            handoff = True
+            reason = f"handoff_keyword:{matched}"
 
     # ---- 第 4 层：落库（会话/消息/trace/人工任务）----
     conv = _touch_conversation(

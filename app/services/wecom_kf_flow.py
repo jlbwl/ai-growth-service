@@ -211,15 +211,22 @@ def _store_inbound(db: Session, item: Dict[str, Any]) -> bool:
         return False
     msgtype = str(item.get("msgtype") or "")
     content = ""
+    open_kfid = str(item.get("open_kfid") or "")
+    external_userid = str(item.get("external_userid") or "")
     if msgtype == "text":
         content = str((item.get("text") or {}).get("content") or "")
     elif msgtype == "event":
-        content = str((item.get("event") or {}).get("event_type") or "")
+        # 事件消息按官方文档**不返回**顶层 open_kfid/external_userid，
+        # 客户标识在 event 子对象里（enter_session 事件带这两个字段）。
+        event = item.get("event") or {}
+        content = str(event.get("event_type") or "")
+        open_kfid = open_kfid or str(event.get("open_kfid") or "")
+        external_userid = external_userid or str(event.get("external_userid") or "")
     db.add(
         WeComKfInbound(
             msgid=msgid,
-            open_kfid=str(item.get("open_kfid") or ""),
-            external_userid=str(item.get("external_userid") or ""),
+            open_kfid=open_kfid,
+            external_userid=external_userid,
             msgtype=msgtype,
             origin=int(item.get("origin") or ORIGIN_CUSTOMER),
             content=content,
@@ -276,18 +283,23 @@ def _handle_row(
     db: Session, client: WeComKfClient, row: WeComKfInbound, model: Optional[ChatModel]
 ) -> str:
     when = now_cn()
+    if not row.open_kfid or not row.external_userid:
+        # 拿不到客服账号/客户标识就无法建会话、也无处可发；事件类消息文档不返回这两个字段
+        return _mark(db, row, "skipped", "missing_ids")
+
     conv_id = conversation_id(row.open_kfid, row.external_userid)
     row.conversation_id = conv_id
     conv = _ensure_conversation(db, conv_id, row.open_kfid, row.external_userid, when)
+    state = _current_service_state(client, row)
+
+    if row.msgtype == "event":
+        # 事件（origin=4）不是客户消息，但 enter_session 要靠它发欢迎语，
+        # 所以事件判断必须在 origin 判断之前，否则欢迎语永远发不出去。
+        return _handle_event(db, client, row, conv, when, state)
 
     if row.origin != ORIGIN_CUSTOMER:
         # 接待人员/系统回执：只留队列记录，不回复也不入会话内容
         return _mark(db, row, "skipped", "not_customer")
-
-    state = _current_service_state(client, row)
-
-    if row.msgtype == "event":
-        return _handle_event(db, client, row, conv, when, state)
 
     if conv.status == "handoff":
         _store_message(db, conv_id, "inbound", row.content, f"{CHANNEL}:{row.msgid}", when)
