@@ -99,7 +99,7 @@ def kf_settings(monkeypatch):
     monkeypatch.setenv("WECOM_KF_SECRET", "kf-secret-for-test")
     monkeypatch.setenv("WECOM_KF_OPEN_KFID", OPEN_KFID)
     monkeypatch.setenv("WECOM_KF_HANDOFF_SERVICER", "")
-    monkeypatch.setenv("WECOM_KF_AI_RECLAIM_SECONDS", "600")
+    monkeypatch.setenv("WECOM_KF_AI_RECLAIM_SECONDS", "7200")
     get_settings.cache_clear()
     yield
     get_settings.cache_clear()
@@ -601,7 +601,7 @@ def _seed_handoff(idles: list[tuple[int, int]]):
 def test_reclaim_over_threshold_ends_session_and_returns_to_ai(
     client, kf_settings, kf_stub
 ) -> None:
-    session, conv_id, now = _seed_handoff([(601, 3)])
+    session, conv_id, now = _seed_handoff([(7201, 3)])
     try:
         stats = wecom_kf_flow.reclaim_idle_handoffs(session, kf_stub, now=now)
         assert stats == {"reclaimed": 1, "skipped": 0, "failed": 0}
@@ -616,7 +616,7 @@ def test_reclaim_over_threshold_ends_session_and_returns_to_ai(
 
 
 def test_reclaim_threshold_boundary_is_not_reclaimed(client, kf_settings, kf_stub) -> None:
-    session, conv_id, now = _seed_handoff([(600, 3)])
+    session, conv_id, now = _seed_handoff([(7200, 3)])
     try:
         stats = wecom_kf_flow.reclaim_idle_handoffs(session, kf_stub, now=now)
         assert stats["reclaimed"] == 0 and stats["skipped"] == 1
@@ -628,8 +628,8 @@ def test_reclaim_threshold_boundary_is_not_reclaimed(client, kf_settings, kf_stu
 
 
 def test_reclaim_skipped_when_servicer_just_replied(client, kf_settings, kf_stub) -> None:
-    # 客户 1 小时前发过，但接待人员 5 秒前刚回复（origin=5）→ 不能抢回
-    session, conv_id, now = _seed_handoff([(3600, 3), (5, 5)])
+    # 客户 4 小时前发过，但接待人员 5 秒前刚回复（origin=5）→ 不能抢回
+    session, conv_id, now = _seed_handoff([(14400, 3), (5, 5)])
     try:
         stats = wecom_kf_flow.reclaim_idle_handoffs(session, kf_stub, now=now)
         assert stats["reclaimed"] == 0 and stats["skipped"] == 1
@@ -641,7 +641,7 @@ def test_reclaim_skipped_when_servicer_just_replied(client, kf_settings, kf_stub
 
 
 def test_reclaim_skipped_when_customer_just_messaged(client, kf_settings, kf_stub) -> None:
-    session, conv_id, now = _seed_handoff([(3600, 5), (30, 3)])
+    session, conv_id, now = _seed_handoff([(14400, 5), (30, 3)])
     try:
         stats = wecom_kf_flow.reclaim_idle_handoffs(session, kf_stub, now=now)
         assert stats["reclaimed"] == 0 and stats["skipped"] == 1
