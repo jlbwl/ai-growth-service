@@ -11,7 +11,9 @@
 - 快照不可变，才能回答"某天的回答基于哪一版"——`ai_traces.kb_version` 指向的
   版本行永远能查出当时的全部条目内容。
 
-版本号语义沿用 `kb-YYYY-MM-DD.N`：按东八区自然日，当天第 N 次发布（N 从 1 开始）。
+版本号语义是 `kb-YYYY-MM-DD.N`，其中 **N 是全局发布序号**（历史所有版本的最大序号 +1）：
+日期只是可读前缀，跨天跨月序号继续递增，保证新版本一定大于历史所有版本。
+比较新旧请统一用 `version_key()`，不要比字符串、也不要只拆 `.` 后的数字。
 初始种子取自 `app/knowledge/kb_v1.json`（含它自带的版本号），只灌一次。
 """
 
@@ -19,6 +21,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from sqlalchemy import select
@@ -32,6 +35,7 @@ from app.db.models import KbEntryRecord, KbVersion, KbVersionEntry
 from app.services import kb, kb_export, kb_validation
 
 VERSION_PREFIX = "kb-"
+_VERSION_PATTERN = re.compile(r"^kb-(\d{4}-\d{2}-\d{2})\.(\d+)$")
 _PUBLISHED_CACHE: Optional[Tuple[str, kb.KnowledgeBase]] = None
 logger = get_logger(__name__)
 
@@ -330,21 +334,31 @@ def update_draft_entry(
 # ---------------------------------------------------------------- 发布与版本
 
 
+def version_key(version: str) -> Tuple[str, int]:
+    """版本新旧比较键：先比日期、再比全局序号；解析不了的版本视为最旧（`("", 0)`）。
+
+    为什么不能直接比字符串：`kb-2026-1-9.x` 会排在 `kb-2026-12-17.x` 后面；
+    也不能只拆 `.` 后面的数字：序号是全局递增的，单看它无法判断两个不同日期版本的新旧。
+    """
+    matched = _VERSION_PATTERN.match((version or "").strip())
+    if not matched:
+        return ("", 0)
+    return (matched.group(1), int(matched.group(2)))
+
+
 def next_version(db: Session) -> str:
-    """`kb-YYYY-MM-DD.N`：当天最大序号 +1；种子可能已占用较大序号（如 `.2`）。"""
-    day = now_cn().date().isoformat()
-    prefix = f"{VERSION_PREFIX}{day}."
-    existing = (
-        db.execute(select(KbVersion.version).where(KbVersion.version.like(f"{prefix}%")))
-        .scalars()
-        .all()
-    )
-    used = set()
-    for version in existing:
-        suffix = version[len(prefix) :]
-        if suffix.isdigit():
-            used.add(int(suffix))
-    return f"{prefix}{max(used) + 1 if used else 1}"
+    """生成下一个版本号：`kb-YYYY-MM-DD.N`，N 为全局发布序号（历史最大值 +1）。
+
+    旧实现按"当天第几次发布"取号：跨天后 `kb-<今天>.1` 会比 `kb-<昨天>.5` 小，
+    前端/脚本按数字比大小就会把旧版本当成新版本。现在序号跨天跨月继续递增，
+    日期只作可读前缀；机器时钟回拨时仍取历史最大日期，保证大于历史所有版本。
+    """
+    keys = [version_key(version) for version in db.execute(select(KbVersion.version)).scalars()]
+    valid = [key for key in keys if key[0]]
+    latest_day = max((day for day, _ in valid), default="")
+    highest = max((seq for _, seq in valid), default=0)
+    day = max(now_cn().date().isoformat(), latest_day)
+    return f"{VERSION_PREFIX}{day}.{highest + 1}"
 
 
 def publish(db: Session, operator: str, note: str = "") -> Dict[str, Any]:

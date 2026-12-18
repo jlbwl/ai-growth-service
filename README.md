@@ -147,6 +147,9 @@ python -m scripts.backfill_events --apply --mapping order_phone_hash.json
   手改不会生效，它只在空库时被当成一次种子。导出逻辑见 `app/services/kb_export.py`。
 - 手工补导（排查 / 首次部署）：`python -m scripts.export_kb [--version kb-YYYY-MM-DD.N] [--stdout]`。
   导出失败只记日志，**不影响发布结果**。
+- 版本号 `kb-YYYY-MM-DD.N` 里的 N 是**全局发布序号**（历史最大值 +1，跨天跨月不重置），
+  日期只作可读前缀；比较新旧请用 `kb_store.version_key()`（先日期后序号），
+  不要比字符串、也不要只拆 `.` 后的数字。
 - 自查：`app/knowledge/kb_v1.json` 的 `meta.kbVersion` 应等于 `/health` 的 `checks.ai.kbVersion`；
   发现与预期不符就报给维护者，不要直接改文件。
 

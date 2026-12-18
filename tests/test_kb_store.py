@@ -58,7 +58,8 @@ def test_edit_draft_does_not_change_published_until_publish(db_session) -> None:
     assert kb_store.load_published(db_session).version == before.version
 
     result = kb_store.publish(db_session, "admin-1", "改撤回口径")
-    assert result["version"].startswith(f"kb-{now_cn().date().isoformat()}.")
+    # 只断言"比发布前新"，不断言日期前缀：版本新旧不能依赖运行当天的日期
+    assert kb_store.version_key(result["version"]) > kb_store.version_key(before.version)
     assert kb_store.is_dirty(db_session) is False
 
     after = kb_store.load_published(db_session)
@@ -109,6 +110,7 @@ def test_version_snapshot_is_immutable(db_session) -> None:
     kb_store.update_draft_entry(db_session, "kb-submit-01", {"title": "交单中心（新）"}, "admin-1")
     second = kb_store.publish(db_session, "admin-1", "第二版")
     assert first["version"] != second["version"]
+    assert kb_store.version_key(second["version"]) > kb_store.version_key(first["version"])
 
     old = kb_store.get_version(db_session, first["version"])
     old_entry = next(item for item in old["entries"] if item["id"] == "kb-submit-01")
@@ -117,6 +119,43 @@ def test_version_snapshot_is_immutable(db_session) -> None:
     new = kb_store.get_version(db_session, second["version"])
     new_entry = next(item for item in new["entries"] if item["id"] == "kb-submit-01")
     assert new_entry["title"] == "交单中心（新）"
+
+
+def test_version_key_orders_by_date_then_global_seq() -> None:
+    key = kb_store.version_key
+    assert key("kb-2026-12-17.5") < key("kb-2026-12-18.6")
+    assert key("kb-2026-12-18.6") < key("kb-2026-12-18.7")
+    # 旧实现会产出"新一天 .1 比昨天 .5 小"的版本，按 key 比较仍是递增的
+    assert key("kb-2026-12-17.5") < key("kb-2026-12-18.1")
+    # 解析不了的版本视为最旧，不会让脏数据排到最前
+    assert key("unknown") < key("kb-2026-12-18.1")
+
+
+def test_publish_version_keeps_growing_across_days(db_session, monkeypatch) -> None:
+    """跨天发布序号继续递增（不回拨到 .1），机器时钟回拨也不会产生更小的版本。"""
+    kb_store.ensure_kb_seeded(db_session)
+    seed = load_seed_kb()
+    seed_key = kb_store.version_key(seed.version)
+    assert seed_key[0]
+
+    clock = {"now": now_cn().replace(year=2026, month=12, day=18, hour=10, minute=0)}
+    monkeypatch.setattr(kb_store, "now_cn", lambda: clock["now"])
+
+    first = kb_store.publish(db_session, "admin-1", "第一天第一次")["version"]
+    second = kb_store.publish(db_session, "admin-1", "第一天第二次")["version"]
+    clock["now"] = clock["now"].replace(day=19)
+    third = kb_store.publish(db_session, "admin-1", "第二天")["version"]
+    clock["now"] = clock["now"].replace(day=1)  # 时钟回拨到更早的日期
+    fourth = kb_store.publish(db_session, "admin-1", "时钟回拨")["version"]
+
+    keys = [kb_store.version_key(item) for item in (seed.version, first, second, third, fourth)]
+    assert keys == sorted(keys)
+    assert len(set(keys)) == len(keys)
+    # 序号是全局的：跨天继续接着涨，而不是回到 1
+    assert kb_store.version_key(first)[1] == seed_key[1] + 1
+    assert kb_store.version_key(third)[1] > kb_store.version_key(second)[1]
+    # 时钟回拨：日期取历史最大值，序号继续 +
+    assert fourth.startswith("kb-2026-12-19.")
 
 
 def test_publish_refuses_when_all_entries_disabled(db_session) -> None:

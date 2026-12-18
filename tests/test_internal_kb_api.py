@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 
+from app.services import kb_store
 from tests.conftest import sign_internal
 
 BASE = "/internal/v1/kb"
@@ -90,7 +91,8 @@ def test_update_and_publish_flow(client) -> None:
     assert published.status_code == 200, published.text
     version = published.json()["data"]["version"]
     assert version.startswith("kb-")
-    assert int(version.rsplit(".", 1)[1]) > int(seed_version.rsplit(".", 1)[1])
+    # 版本新旧按 (日期, 全局序号) 比，不能只拆 `.` 后的数字：跨天后序号不重置
+    assert kb_store.version_key(version) > kb_store.version_key(seed_version)
     assert published.json()["data"]["publishedBy"] == "admin-42"
 
     versions = client.get(
