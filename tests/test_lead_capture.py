@@ -165,7 +165,9 @@ def test_phone_never_appears_in_logs(client, db_session, live_llm, fake_promo, m
     assert PHONE not in caplog.text
 
 
-def test_kf_channel_uses_wecom_consent_source(db_session, live_llm, fake_promo, monkeypatch):
+def test_kf_channel_uses_wecom_consent_source(
+    db_session, live_llm, fake_promo, monkeypatch, kf_role_map
+):
     from app.services import lead_capture
     from app.services.ai_chat import answer_question
 
@@ -181,6 +183,7 @@ def test_kf_channel_uses_wecom_consent_source(db_session, live_llm, fake_promo, 
         model=stub,
         channel="wecom_kf",
         channel_user_id="wmExternalUser01",
+        open_kfid="wkTESTKF01",
     )
     assert f"尾号 {TAIL}" in prompt.reply
 
@@ -192,6 +195,7 @@ def test_kf_channel_uses_wecom_consent_source(db_session, live_llm, fake_promo, 
         model=stub,
         channel="wecom_kf",
         channel_user_id="wmExternalUser01",
+        open_kfid="wkTESTKF01",
     )
     assert agreed.reply == lead_capture.REGISTERED_REPLY
     lead = db_session.query(Lead).one()

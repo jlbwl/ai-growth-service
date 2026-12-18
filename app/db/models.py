@@ -447,6 +447,8 @@ class AiTrace(Base):
     model: Mapped[str] = mapped_column(String(64), nullable=False, default="")
     # live（真实模型）/ demo（未开启，固定话术）
     mode: Mapped[str] = mapped_column(String(12), nullable=False, default="demo")
+    # 本轮实际生效的人设（onboarding / service）；站内 h5 只有一套人设，为空串
+    persona: Mapped[str] = mapped_column(String(16), nullable=False, default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow)
 
 

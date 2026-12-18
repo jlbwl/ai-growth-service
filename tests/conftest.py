@@ -30,6 +30,9 @@ os.environ["GROWTH_INTERNAL_API_ENABLED"] = "true"
 os.environ["WECOM_MODE"] = "none"
 os.environ["WECOM_TOKEN"] = ""
 os.environ["WECOM_AES_KEY"] = ""
+# 客服账号角色映射：测试必须确定性，不能被本机 .env 里的真实 kfid 影响。
+# 默认留空（用例各自用 WECOM_KF_OPEN_KFID* 或 kf_role_map fixture 指定）。
+os.environ["WECOM_KF_ROLE_MAP"] = ""
 os.environ["PUBLIC_BASE_PATH"] = ""
 # 答疑默认走演示模式：测试必须确定性，不能被开发者本地 .env 里的真实密钥影响
 os.environ["LLM_ENABLED"] = "false"
@@ -207,6 +210,22 @@ def db_session():
         yield session
     finally:
         session.close()
+
+
+@pytest.fixture()
+def kf_role_map(monkeypatch) -> Generator[None, None, None]:
+    """给"直接调用 answer_question(channel=wecom_kf)"的用例准备角色映射。
+
+    企微渠道的角色只认显式映射（未登记 kfid 会被拒绝），所以这类用例必须带上
+    open_kfid + 映射，不能像过去一样只传 channel。
+    """
+    monkeypatch.setenv(
+        "WECOM_KF_ROLE_MAP",
+        '{"wkTESTKF01":"onboarding","wkTESTKFSERVICE02":"service"}',
+    )
+    get_settings.cache_clear()
+    yield
+    get_settings.cache_clear()
 
 
 @pytest.fixture()

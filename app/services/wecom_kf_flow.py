@@ -17,8 +17,9 @@
   2 额外落 `human_tasks` 交人工接入，避免盲目发送导致一堆 95018。
 
 欢迎语（`enter_session` 事件）：
-- 文案集中在 `ai_chat.KF_WELCOME_TEXTS`，按 `open_kfid` 选人设后取，流程代码不写文案；
-  「金卢比网络客服」面向合作会员，其余（含未登记账号）回落入驻咨询那一套；
+- 文案集中在 `ai_chat.KF_WELCOME_TEXTS`，按 `open_kfid` 对应的角色取，流程代码不写文案；
+- 角色只认 `WECOM_KF_ROLE_MAP` 的显式映射：未登记账号在 `_handle_row` 就标 failed
+  `unknown_kfid`，不回复、也不回落成入驻咨询；
 - 事件报文的 `open_kfid/external_userid` 只在 `event` 子对象里（顶层没有），由落库时补齐；
 - 只有 `service_state` 为 0/1 才发，2/3/4 或查询失败直接跳过，不重试、不猜状态；
 - 发送前过 `ai_guard.check_output`（数字白名单/无承诺/无链接）+ 渠道校验，不过就标 failed；
@@ -77,6 +78,7 @@ from app.services.conversation_state import (
 from app.services.llm_client import (
     ChatModel,
     get_chat_model,
+    kf_persona,
 )
 from app.services.wecom_kf_client import WeComKfClient, WeComKfError
 
@@ -365,6 +367,12 @@ def _handle_row(
     if not row.open_kfid or not row.external_userid:
         # 拿不到客服账号/客户标识就无法建会话、也无处可发；事件类消息文档不返回这两个字段
         return _mark(db, row, "skipped", "missing_ids")
+
+    if not kf_persona(row.open_kfid):
+        # 未登记的客服账号：不知道该按哪套边界说话，宁可不回（也不按"入驻"兜底），
+        # 标 failed 让运维在队列里看得见——新账号接入忘了配映射会立刻暴露。
+        logger.warning("[kf] 未登记的客服账号 open_kfid=%s msgid=%s", row.open_kfid, row.msgid)
+        return _mark(db, row, "failed", "unknown_kfid")
 
     conv_id = conversation_id(row.open_kfid, row.external_userid)
     row.conversation_id = conv_id

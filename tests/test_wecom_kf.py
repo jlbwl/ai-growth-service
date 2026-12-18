@@ -447,11 +447,10 @@ def test_service_kfid_uses_service_prompt(
     assert kf_stub.sent == [(EXTERNAL, OPEN_KFID_SERVICE, INNER_TEXT_ANSWER)]
 
 
-def test_unknown_kfid_falls_back_to_onboarding_prompt(
+def test_unknown_kfid_is_rejected_without_model_call(
     client, kf_settings, kf_stub, monkeypatch, live_llm
 ) -> None:
-    from app.services.llm_client import SYSTEM_PROMPT_ONBOARDING
-
+    """未登记的 open_kfid 不再回落入驻人设：标 failed unknown_kfid，不回话、不调模型。"""
     model = StubModel(answer=INNER_TEXT_ANSWER)
     monkeypatch.setattr(wecom_kf_flow, "get_chat_model", lambda: model)
 
@@ -459,7 +458,17 @@ def test_unknown_kfid_falls_back_to_onboarding_prompt(
         client, kf_stub, [_text_item("kf-prompt-3", "注册流程是什么", open_kfid=OPEN_KFID_UNKNOWN)]
     )
 
-    assert _prompt_of_call(model) == SYSTEM_PROMPT_ONBOARDING
+    assert model.calls == []
+    assert kf_stub.sent == []
+    assert kf_stub.send_attempts == 0
+    session = get_session_factory()()
+    try:
+        row = session.get(wecom_models.WeComKfInbound, "kf-prompt-3")
+        assert row is not None and row.status == "failed" and row.error == "unknown_kfid"
+        # 没登记就不该建会话：避免把客户挂到一个连边界都没定的账号上
+        assert session.query(Conversation).count() == 0
+    finally:
+        session.close()
 
 
 def test_resolve_system_prompt_only_splits_kf_channel(kf_settings) -> None:
@@ -467,8 +476,15 @@ def test_resolve_system_prompt_only_splits_kf_channel(kf_settings) -> None:
         SYSTEM_PROMPT,
         SYSTEM_PROMPT_ONBOARDING,
         SYSTEM_PROMPT_SERVICE,
+        kf_persona,
         resolve_system_prompt,
     )
+
+    assert kf_persona(OPEN_KFID) == "onboarding"
+    assert kf_persona(OPEN_KFID_SERVICE) == "service"
+    # 未登记账号不猜角色（空串），由流程层直接拒绝
+    assert kf_persona(OPEN_KFID_UNKNOWN) == ""
+    assert kf_persona("") == ""
 
     assert resolve_system_prompt("wecom_kf", OPEN_KFID) is SYSTEM_PROMPT_ONBOARDING
     assert resolve_system_prompt("wecom_kf", OPEN_KFID_SERVICE) is SYSTEM_PROMPT_SERVICE
@@ -660,10 +676,10 @@ def test_sticky_window_expiry_falls_back_to_account_default(
     assert model.calls[1][0] == SYSTEM_PROMPT_ONBOARDING
 
 
-def test_persona_switch_stops_after_limit(
+def test_persona_switch_limit_hands_off_instead_of_locking(
     db_session, kf_settings, live_llm
 ) -> None:
-    """来回切换超过 2 次就锁回本账号默认人设：正常答疑，不甩人工、不提示转接。"""
+    """来回切换超过 2 次：不锁回默认人设硬答，直接转人工（stage=persona_switch_limit）。"""
     from app.services.llm_client import SYSTEM_PROMPT_ONBOARDING, SYSTEM_PROMPT_SERVICE
 
     model = StubModel(answer=INNER_TEXT_ANSWER)
@@ -673,15 +689,14 @@ def test_persona_switch_stops_after_limit(
     _ask(db_session, "培训资料在哪学", conv_id=conv_id, open_kfid=OPEN_KFID, model=model)
     assert [call[0] for call in model.calls] == [SYSTEM_PROMPT_SERVICE, SYSTEM_PROMPT_ONBOARDING]
 
-    third = _ask(db_session, "预付和尾款是什么意思", conv_id=conv_id, open_kfid=OPEN_KFID, model=model)
-    assert model.calls[2][0] == SYSTEM_PROMPT_ONBOARDING
-    assert third.reply == INNER_TEXT_ANSWER
-    assert TRANSITION_LEAD not in third.reply
-    assert third.handoff is False
-
-    fourth = _ask(db_session, "结算怎么结", conv_id=conv_id, open_kfid=OPEN_KFID, model=model)
-    assert model.calls[3][0] == SYSTEM_PROMPT_ONBOARDING
-    assert fourth.guard_stage == "ok"
+    third = _ask(
+        db_session, "预付和尾款是什么意思", conv_id=conv_id, open_kfid=OPEN_KFID, model=model
+    )
+    # 到上限这一轮不再调模型：交给人工，避免来回换人设把两边口径都说错
+    assert len(model.calls) == 2
+    assert third.guard_stage == "persona_switch_limit"
+    assert third.handoff is True
+    assert third.reply.startswith(ai_guard.FALLBACK_BASE)
 
     conv = db_session.get(Conversation, conv_id)
     assert conv is not None and conv.persona == "onboarding" and conv.persona_switches == 2
@@ -705,6 +720,160 @@ def test_persona_switch_does_not_touch_web_channel(db_session, live_llm) -> None
     assert result.reply == INNER_TEXT_ANSWER
     conv = db_session.get(Conversation, "conv_persona_web")
     assert conv is not None and conv.persona == "" and conv.persona_switches == 0
+
+
+def test_persona_ambiguous_topic_asks_then_hands_off(
+    db_session, kf_settings, live_llm
+) -> None:
+    """换过人设后遇到平局话题：不默认沿用，先反问；连续两轮分不清再转人工。"""
+    from app.services.llm_client import SYSTEM_PROMPT_SERVICE
+
+    model = StubModel(answer=INNER_TEXT_ANSWER)
+    conv_id = "conv_persona_amb"
+
+    _ask(db_session, "预付和尾款是什么意思", conv_id=conv_id, open_kfid=OPEN_KFID, model=model)
+    assert model.calls[0][0] == SYSTEM_PROMPT_SERVICE
+
+    first = _ask(
+        db_session, "驳回和审核有什么区别", conv_id=conv_id, open_kfid=OPEN_KFID, model=model
+    )
+    assert len(model.calls) == 1
+    assert first.guard_stage == "persona_ambiguous" and first.handoff is False
+
+    second = _ask(
+        db_session, "驳回审核材料这块有什么区别吗", conv_id=conv_id, open_kfid=OPEN_KFID, model=model
+    )
+    assert len(model.calls) == 1
+    assert second.guard_stage == "persona_ambiguous" and second.handoff is True
+
+    conv = db_session.get(Conversation, conv_id)
+    # 歧义轮不改人设、也不消耗切换次数
+    assert conv is not None and conv.persona == "service" and conv.persona_switches == 1
+
+
+# ---------------------------------------------------------------- 角色级话题硬边界
+def test_onboarding_account_denies_commission_without_model(
+    db_session, kf_settings, live_llm
+) -> None:
+    """入驻咨询账号问佣金：固定拒绝 + 转人工，不调模型、不给金额/时效、不推给另一个账号。"""
+    model = StubModel(answer=INNER_TEXT_ANSWER)
+    result = _ask(db_session, "佣金怎么结算", conv_id="conv_role_1", open_kfid=OPEN_KFID, model=model)
+
+    assert model.calls == []
+    assert result.guard_stage == "role_account_denied"
+    assert result.handoff is True
+    assert result.reply.startswith(ai_guard.ROLE_ACCOUNT_DENIED)
+    assert not any(ch.isdigit() for ch in result.reply)
+    for banned in ("另一个客服", "网络客服", "入驻客服", "转接", "请咨询"):
+        assert banned not in result.reply
+
+
+def test_onboarding_account_denies_self_commission_query(
+    db_session, kf_settings, live_llm
+) -> None:
+    """自指查询（我的佣金记录）在入驻账号里连身份验证都不发起，直接固定拒绝。"""
+    model = StubModel(answer=INNER_TEXT_ANSWER)
+    result = _ask(
+        db_session, "我的佣金记录", conv_id="conv_role_2", open_kfid=OPEN_KFID, model=model
+    )
+
+    assert model.calls == []
+    assert result.guard_stage == "identity_role_denied"
+    assert result.handoff is True
+
+
+def test_service_account_answers_commission_flow_with_model(
+    db_session, kf_settings, live_llm
+) -> None:
+    """网络客服问"佣金怎么结算"是流程问题：照常用业务人设作答（金额/时效仍由输出校验兜底）。"""
+    from app.services.llm_client import SYSTEM_PROMPT_SERVICE
+
+    model = StubModel(answer=INNER_TEXT_ANSWER)
+    result = _ask(
+        db_session, "佣金怎么结算", conv_id="conv_role_3", open_kfid=OPEN_KFID_SERVICE, model=model
+    )
+
+    assert model.calls[0][0] == SYSTEM_PROMPT_SERVICE
+    assert result.guard_stage == "ok"
+
+
+def test_service_account_does_not_onboard_new_user(
+    db_session, kf_settings, live_llm
+) -> None:
+    """网络客服遇到新客注册：只回"需先完成入驻"+ 引导留资，不调模型、不把人推走。"""
+    model = StubModel(answer=INNER_TEXT_ANSWER)
+    result = _ask(
+        db_session, "怎么注册", conv_id="conv_role_4", open_kfid=OPEN_KFID_SERVICE, model=model
+    )
+
+    assert model.calls == []
+    assert result.guard_stage == "role_service_onboard"
+    assert result.reply == ai_guard.ROLE_SERVICE_ONBOARDING
+    assert result.handoff is False
+    assert "手机号" in result.reply
+
+
+def test_service_account_ambiguous_onboarding_hands_off(
+    db_session, kf_settings, live_llm
+) -> None:
+    """同一句里既像入驻又像做单：不猜，转人工确认。"""
+    model = StubModel(answer=INNER_TEXT_ANSWER)
+    result = _ask(
+        db_session,
+        "怎么注册之后再怎么交单",
+        conv_id="conv_role_5",
+        open_kfid=OPEN_KFID_SERVICE,
+        model=model,
+    )
+
+    assert model.calls == []
+    assert result.guard_stage == "role_service_ambiguous"
+    assert result.handoff is True
+
+
+# ---------------------------------------------------------------- 角色映射配置
+def _settings(**kwargs: str):
+    """构造独立 Settings：不读 .env（避免本机配置干扰），字段用 alias 传。"""
+    from app.core.config import Settings
+
+    return Settings(_env_file=None, **kwargs)  # type: ignore[call-arg]
+
+
+def test_role_map_validation_requires_exactly_one_each() -> None:
+    ok = _settings(WECOM_KF_ROLE_MAP='{"wkA":"onboarding","wkB":"service"}')
+    assert ok.wecom_kf_roles == {"wkA": "onboarding", "wkB": "service"}
+    assert ok.wecom_kf_roles_error == ""
+
+    assert "缺少角色" in _settings(WECOM_KF_ROLE_MAP='{"wkA":"onboarding"}').wecom_kf_roles_error
+    duplicated = _settings(WECOM_KF_ROLE_MAP='{"wkA":"onboarding","wkB":"onboarding"}')
+    assert "重复" in duplicated.wecom_kf_roles_error
+    unknown = _settings(WECOM_KF_ROLE_MAP='{"wkA":"boss","wkB":"service"}')
+    assert "未知角色" in unknown.wecom_kf_roles_error
+    assert "未配置" in _settings(WECOM_KF_ROLE_MAP="").wecom_kf_roles_error
+    # 写了但不是合法 JSON：不回退旧字段，按配置错误处理
+    broken = _settings(
+        WECOM_KF_OPEN_KFID="wkA",
+        WECOM_KF_OPEN_KFID_SERVICE="wkB",
+        WECOM_KF_ROLE_MAP="{wkA:onboarding}",
+    )
+    assert "不是合法的 JSON" in broken.wecom_kf_roles_error
+
+
+def test_legacy_kfid_fields_only_synthesize_roles_when_map_empty() -> None:
+    legacy = _settings(WECOM_KF_OPEN_KFID="wkA", WECOM_KF_OPEN_KFID_SERVICE="wkB")
+    assert legacy.wecom_kf_roles == {"wkA": "onboarding", "wkB": "service"}
+    assert legacy.wecom_kf_roles_error == ""
+
+    mapped = _settings(
+        WECOM_KF_OPEN_KFID="wkA",
+        WECOM_KF_OPEN_KFID_SERVICE="wkB",
+        WECOM_KF_ROLE_MAP='{"wkC":"onboarding","wkD":"service"}',
+    )
+    assert mapped.wecom_kf_roles == {"wkC": "onboarding", "wkD": "service"}
+
+    # 两个字段填成同一个 kfid：映射里会少一个角色，直接算配置错误
+    same = _settings(WECOM_KF_OPEN_KFID="wkA", WECOM_KF_OPEN_KFID_SERVICE="wkA")
+    assert "缺少角色" in same.wecom_kf_roles_error
 
 
 def test_history_is_appended_after_prompt_in_order(
@@ -1137,14 +1306,20 @@ def test_onboarding_kfid_enter_session_keeps_onboarding_welcome(
     assert kf_stub.sent == [(EXTERNAL, OPEN_KFID, GREETING_LIVE)]
 
 
-def test_unknown_kfid_enter_session_falls_back_to_onboarding_welcome(
+def test_unknown_kfid_enter_session_is_rejected(
     client, kf_settings, kf_stub, live_llm
 ) -> None:
-    from app.services.ai_chat import GREETING_LIVE
-
+    """未登记账号的进入事件：不猜人设、不发欢迎语，标 failed 让运维看得见。"""
     _post_event(client, kf_stub, [_enter_session_item("kf-ev-unk-1", open_kfid=OPEN_KFID_UNKNOWN)])
 
-    assert kf_stub.sent == [(EXTERNAL, OPEN_KFID_UNKNOWN, GREETING_LIVE)]
+    assert kf_stub.sent == []
+    assert kf_stub.send_attempts == 0
+    session = get_session_factory()()
+    try:
+        row = session.get(wecom_models.WeComKfInbound, "kf-ev-unk-1")
+        assert row is not None and row.status == "failed" and row.error == "unknown_kfid"
+    finally:
+        session.close()
 
 
 def test_demo_mode_uses_demo_welcome_for_each_account(client, kf_settings, kf_stub) -> None:
@@ -1256,8 +1431,9 @@ def test_all_welcome_texts_pass_output_and_channel_guard(kf_settings) -> None:
     assert kf_welcome(OPEN_KFID_SERVICE) == KF_WELCOME_TEXTS["service"]["live"]
     assert kf_welcome(OPEN_KFID_SERVICE, demo=True) == KF_WELCOME_TEXTS["service"]["demo"]
     assert kf_welcome(OPEN_KFID) == KF_WELCOME_TEXTS["onboarding"]["live"]
-    assert kf_welcome(OPEN_KFID_UNKNOWN) == KF_WELCOME_TEXTS["onboarding"]["live"]
-    assert kf_welcome("") == KF_WELCOME_TEXTS["onboarding"]["live"]
+    # 未登记账号/空 kfid 没有欢迎语：由流程层拒绝，绝不回落成入驻咨询
+    assert kf_welcome(OPEN_KFID_UNKNOWN) == ""
+    assert kf_welcome("") == ""
 
 
 def test_invalid_welcome_text_is_marked_failed_instead_of_silently_sent(

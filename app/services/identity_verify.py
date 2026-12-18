@@ -43,7 +43,7 @@ from app.db.models import (
     IdentityChallenge,
     Message,
 )
-from app.services.ai_guard import check_self_data_output
+from app.services.ai_guard import check_self_data_output, role_account_denied_reply
 from app.services.lead_capture import detect_phone
 from app.services.promo_client import PromoClient, PromoError
 
@@ -101,6 +101,7 @@ STAGE_BY_ACTION = {
     "query_not_found": "identity_query_not_found",
     "query_unavailable": "identity_query_down",
     "query_output_invalid": "identity_query_blocked",
+    "role_denied": "identity_role_denied",
 }
 
 _STATUS_TEXT = {
@@ -632,11 +633,23 @@ def handle_turn(
     channel_user_id: str,
     text: str,
     when: datetime,
+    allow_self_data: bool = True,
 ) -> TurnResult:
+    """处理身份验证相关的一轮。
+
+    `allow_self_data=False`（入驻咨询账号）：佣金/结算属于账户数据，这个账号既不查也不
+    引导验证——直接固定拒绝 + 转人工，也不把客户引到另一个客服账号。
+    """
     uid = binding_uid(channel, channel_user_id, conversation_id)
     value = (text or "").strip()
     binding = get_active_binding(db, channel, uid)
     challenge, expired = _latest_challenge(db, channel, uid, when)
+
+    if not allow_self_data and (
+        is_self_query(value) or _UNBIND.match(value) or _REVERIFY.match(value)
+    ):
+        logger.info("[identity] 本账号不提供账户数据查询 channel=%s", channel)
+        return TurnResult(action="role_denied", reply=role_account_denied_reply(channel))
 
     if _UNBIND.match(value):
         if binding is not None:

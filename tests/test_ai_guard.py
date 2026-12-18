@@ -117,3 +117,60 @@ def test_handoff_notice_does_not_duplicate_safety_tip() -> None:
     merged = ai_guard.with_handoff_notice(text, ai_guard.CHANNEL_WEB)
     assert merged.count("身份证号、银行卡号或验证码") == 1
     assert "流程答疑" in merged and "提交登记" in merged
+
+
+# ---------------------------------------------------------------- 角色级分桶与新红线
+def test_input_buckets_allow_flow_but_keep_money_and_timing_red_lines() -> None:
+    """入驻账号允许问"拉新流程"，网络客服允许问"佣金/到账流程"；金额与时效口径谁都拦。"""
+    assert not ai_guard.scan_input("拉新怎么做", "onboarding").blocked
+    assert ai_guard.scan_input("拉新怎么做").blocked
+    assert ai_guard.scan_input("拉新怎么做", "service").blocked
+    # 奖励/返佣仍然拦（两个角色都拦）
+    assert ai_guard.scan_input("拉新奖励是多少", "onboarding").blocked
+
+    assert not ai_guard.scan_input("佣金怎么结算", "service").blocked
+    assert not ai_guard.scan_input("到账流程是什么", "service").blocked
+    assert ai_guard.scan_input("佣金是多少", "service").blocked
+    assert ai_guard.scan_input("几天到账", "service").blocked
+    assert ai_guard.scan_input("每单多少钱", "service").blocked
+
+
+def test_output_rejects_cross_account_and_urgency_promises() -> None:
+    for text in (
+        "建议您咨询入驻客服。",
+        "这块帮您转接给网络客服。",
+        "我帮您加急处理一下。",
+        "给您走内部通道优先处理。",
+    ):
+        assert not ai_guard.check_output(text, set()).ok, text
+
+
+def test_role_fixed_replies_pass_guards_and_never_leak_accounts_or_numbers() -> None:
+    denied = ai_guard.role_account_denied_reply(ai_guard.CHANNEL_WECOM_KF)
+    replies = (
+        denied,
+        ai_guard.service_onboarding_reply(),
+        ai_guard.service_onboarding_ambiguous_reply(ai_guard.CHANNEL_WECOM_KF),
+    )
+    for reply in replies:
+        assert ai_guard.check_output(reply, set()).ok, reply
+        assert ai_guard.check_channel_output(reply, ai_guard.CHANNEL_WECOM_KF).ok, reply
+        assert not any(ch.isdigit() for ch in reply), reply
+
+    # 拒绝话术不能把客户引到另一个客服账号，也不给金额/比例/时效
+    for banned in ("另一个客服", "网络客服", "入驻客服", "转接", "请咨询", "到账", "比例"):
+        assert banned not in denied
+
+
+def test_small_talk_and_fallback_use_persona_copy() -> None:
+    assert "入驻答疑" in ai_guard.small_talk_reply("你好")
+    assert "网络客服" in ai_guard.small_talk_reply("你好", "service")
+
+    for persona in ("", "onboarding", "service"):
+        for text in ("你好", "谢谢啦", "好的", "拜拜"):
+            reply = ai_guard.small_talk_reply(text, persona)
+            assert reply, (persona, text)
+            assert ai_guard.check_output(reply, set()).ok, reply
+        # 转人工指路也按人设取，且都能过校验（含"会有同事联系你"这段已审阅文案）
+        fallback = ai_guard.fallback_reply(ai_guard.CHANNEL_WECOM_KF, persona)
+        assert ai_guard.check_output(fallback, set()).ok, fallback

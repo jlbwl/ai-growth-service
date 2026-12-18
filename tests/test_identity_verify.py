@@ -412,7 +412,7 @@ def test_unbind_then_query_requires_verification_again(
 
 # ---------------------------------------------------------------- 渠道隔离 / 只能查本人
 def test_channels_are_isolated_even_with_same_user_key(
-    client, db_session, fake_promo, monkeypatch
+    client, db_session, fake_promo, monkeypatch, kf_role_map
 ):
     fake = FakeIdentityPromo()
     _use_fake(monkeypatch, fake)
@@ -427,28 +427,31 @@ def test_channels_are_isolated_even_with_same_user_key(
         db_session,
         question="我的佣金",
         conversation_id=kf_conv,
-        campaign_id="kf:wkTEST",
+        campaign_id="kf:wkTESTKFSERVICE02",
         model=stub,
         channel="wecom_kf",
         channel_user_id="shared-user-01",
+        open_kfid="wkTESTKFSERVICE02",
     )
     answer_question(
         db_session,
         question=PHONE_B,
         conversation_id=kf_conv,
-        campaign_id="kf:wkTEST",
+        campaign_id="kf:wkTESTKFSERVICE02",
         model=stub,
         channel="wecom_kf",
         channel_user_id="shared-user-01",
+        open_kfid="wkTESTKFSERVICE02",
     )
     result = answer_question(
         db_session,
         question="123456",
         conversation_id=kf_conv,
-        campaign_id="kf:wkTEST",
+        campaign_id="kf:wkTESTKFSERVICE02",
         model=stub,
         channel="wecom_kf",
         channel_user_id="shared-user-01",
+        open_kfid="wkTESTKFSERVICE02",
     )
 
     assert "88.00" in result.reply

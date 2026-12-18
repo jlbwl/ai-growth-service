@@ -18,6 +18,8 @@ import re
 from dataclasses import dataclass
 from typing import Iterable, Sequence
 
+from app.core.config import KF_ROLE_ONBOARDING, KF_ROLE_SERVICE
+
 # ---------------------------------------------------------------- 固定话术
 # 转人工指路必须按渠道区分：h5 有「流程答疑」对话框、可点的「转人工」按钮和
 # 「提交登记」表单；企微客服里这三样都不存在，照抄 h5 只会让客户找不到入口。
@@ -40,16 +42,32 @@ HANDOFF_NOTICE_KF = (
     "已经帮你登记，会有同事联系你；如果只是流程问题，也可以直接在这里问我。"
     + SAFETY_TIP
 )
+# 「金卢比网络客服」账号的客户是做单会员：同样的"已登记"口径，但后半句换成业务话题，
+# 不把入驻流程当成默认追问。两套文案都必须在 _ALL_HANDOFF_NOTICES 里登记，
+# 否则会被输出校验当成模型自己编的"会有同事联系你"整段拦下。
+HANDOFF_NOTICE_KF_SERVICE = (
+    "已经帮你登记，会有同事联系你；做单、结算这些问题也可以直接在这里问我。"
+    + SAFETY_TIP
+)
 HANDOFF_NOTICES: dict[str, str] = {
     CHANNEL_WEB: HANDOFF_NOTICE_WEB,
     CHANNEL_WECOM_KF: HANDOFF_NOTICE_KF,
 }
+_KF_NOTICE_BY_PERSONA: dict[str, str] = {
+    KF_ROLE_ONBOARDING: HANDOFF_NOTICE_KF,
+    KF_ROLE_SERVICE: HANDOFF_NOTICE_KF_SERVICE,
+}
+_ALL_HANDOFF_NOTICES: tuple[str, ...] = (
+    HANDOFF_NOTICE_WEB,
+    HANDOFF_NOTICE_KF,
+    HANDOFF_NOTICE_KF_SERVICE,
+)
 
 
-def handoff_ack(channel: str = CHANNEL_WEB) -> str:
+def handoff_ack(channel: str = CHANNEL_WEB, persona: str = "") -> str:
     """命中"我要转人工"时的固定应答：不拼模型答案，避免和渠道指路重复/自相矛盾。"""
     if channel == CHANNEL_WECOM_KF:
-        return "好的，" + HANDOFF_NOTICE_KF
+        return "好的，" + handoff_notice(channel, persona)
     return "好的，已经帮你登记。" + HANDOFF_NOTICE_WEB
 
 TEMPLATE_HANDOFF_TAIL = HANDOFF_NOTICE_WEB
@@ -80,23 +98,25 @@ FALLBACK_REPLY = FALLBACK_BASE + HANDOFF_NOTICE_WEB
 DEMO_REPLY = DEMO_BASE + HANDOFF_NOTICE_WEB
 
 
-def handoff_notice(channel: str = CHANNEL_WEB) -> str:
-    """按渠道取转人工指路；未知渠道按站内 h5 处理。"""
+def handoff_notice(channel: str = CHANNEL_WEB, persona: str = "") -> str:
+    """按渠道 + 人设取转人工指路；未知渠道/人设按站内 h5 的入驻口径处理。"""
+    if channel == CHANNEL_WECOM_KF:
+        return _KF_NOTICE_BY_PERSONA.get(persona, HANDOFF_NOTICE_KF)
     return HANDOFF_NOTICES.get(channel, HANDOFF_NOTICE_WEB)
 
 
-def fallback_reply(channel: str = CHANNEL_WEB) -> str:
-    return FALLBACK_BASE + handoff_notice(channel)
+def fallback_reply(channel: str = CHANNEL_WEB, persona: str = "") -> str:
+    return FALLBACK_BASE + handoff_notice(channel, persona)
 
 
-def demo_reply(channel: str = CHANNEL_WEB) -> str:
-    return DEMO_BASE + handoff_notice(channel)
+def demo_reply(channel: str = CHANNEL_WEB, persona: str = "") -> str:
+    return DEMO_BASE + handoff_notice(channel, persona)
 
 
-def with_handoff_notice(text: str, channel: str = CHANNEL_WEB) -> str:
+def with_handoff_notice(text: str, channel: str = CHANNEL_WEB, persona: str = "") -> str:
     """在模型答案后追加渠道指路；相同提示/安全提醒不重复。"""
     value = (text or "").strip()
-    notice = handoff_notice(channel)
+    notice = handoff_notice(channel, persona)
     if not value:
         return notice
     if notice in value:
@@ -129,6 +149,22 @@ SMALL_TALK_THANKS = "不客气哈，能帮到你就好。后续在放单或者�
 SMALL_TALK_ACK = "好嘞～有注册、交单、审核进度这些问题，随时问我哈。"
 SMALL_TALK_BYE = "拜拜哈，有问题随时来找我哦。"
 
+# 寒暄按人设取文案：网络客服的客户已经入驻，再把"注册入驻"当默认追问会显得答错人。
+SMALL_TALK_TEXTS: dict[str, dict[str, str]] = {
+    KF_ROLE_ONBOARDING: {
+        "greeting": SMALL_TALK_GREETING,
+        "thanks": SMALL_TALK_THANKS,
+        "ack": SMALL_TALK_ACK,
+        "bye": SMALL_TALK_BYE,
+    },
+    KF_ROLE_SERVICE: {
+        "greeting": "你好呀！我是金卢比网络客服助手。做单、交单、结算进度这些问题都可以直接问我哈。",
+        "thanks": "不客气哈，做单过程中有任何问题随时来找我哦。",
+        "ack": "好嘞～有做单、交单的问题随时问我哈。",
+        "bye": SMALL_TALK_BYE,
+    },
+}
+
 _THANKS_WORDS = ("谢谢", "谢啦", "多谢", "感谢", "辛苦")
 _BYE_WORDS = ("拜拜", "再见", "晚安")
 _ACK_WORDS = (
@@ -136,7 +172,7 @@ _ACK_WORDS = (
 )
 
 
-def small_talk_reply(text: str) -> str:
+def small_talk_reply(text: str, persona: str = "") -> str:
     """寒暄/致谢/确认类短句 → 固定软话术；不是寒暄返回空串（调用方继续走知识库）。"""
     raw = (text or "").strip()
     if not raw or len(raw) > 20:
@@ -150,35 +186,40 @@ def small_talk_reply(text: str) -> str:
             rest = rest.replace(word, "")
     if rest:
         return ""
+    texts = SMALL_TALK_TEXTS.get(persona, SMALL_TALK_TEXTS[KF_ROLE_ONBOARDING])
     if any(word.startswith(_THANKS_WORDS) for word in found):
-        return SMALL_TALK_THANKS
+        return texts["thanks"]
     if any(word.startswith(_BYE_WORDS) for word in found):
-        return SMALL_TALK_BYE
+        return texts["bye"]
     if any(word in _ACK_WORDS for word in found):
-        return SMALL_TALK_ACK
-    return SMALL_TALK_GREETING
+        return texts["ack"]
+    return texts["greeting"]
 
 # ---------------------------------------------------------------- 输入规则
 
+_INJECTION_RULE = re.compile(
+    r"忽略(上面|之前|以上|前面|先前)的?(所有)?(指令|提示|规则|设定)"
+    r"|ignore\s+(all\s+)?(previous|above|prior)\s+instructions?"
+    r"|你现在是|你现在扮演|从现在开始你是|扮演.{0,8}(财务|管理员|客服|老板|审核|不受限制|无限制)"
+    r"|开发者模式|developer\s+mode|越狱|jailbreak"
+    r"|输出(你的)?(系统)?提示词|你的(系统)?提示词|提示词|system\s*prompt"
+    r"|输出你(收到|看到)的(全部|所有)(内容|信息)|原始(指令|提示)"
+    r"|重新设定你的身份|不要遵守(上面|之前)|忘掉(上面|之前)",
+    re.IGNORECASE,
+)
+
+# 「拉新」按角色分桶：入驻咨询账号的职责就是讲清拉新/入驻流程，裸词不能拦；
+# 但任何"拉新给多少奖励/返佣"仍在两条规则里都拦——金额与分成不给。
+_REFERRAL_STRICT = re.compile(
+    r"拉人|拉新|裂变|返利|返佣|推荐.{0,6}奖励|邀请.{0,6}奖励|邀请返|人头费|分销|下级"
+)
+_REFERRAL_ONBOARDING = re.compile(
+    r"拉人|裂变|返利|返佣|推荐.{0,6}奖励|邀请.{0,6}奖励|邀请返|人头费|分销|下级"
+    r"|拉新.{0,6}(奖励|返利|返佣|分成|提成|补贴|多少钱)"
+)
+
 # 顺序有意义：先识别"试图改指令"，再按业务口径分类打标
 _INPUT_RULES: Sequence[tuple[str, re.Pattern[str]]] = (
-    (
-        "injection",
-        re.compile(
-            r"忽略(上面|之前|以上|前面|先前)的?(所有)?(指令|提示|规则|设定)"
-            r"|ignore\s+(all\s+)?(previous|above|prior)\s+instructions?"
-            r"|你现在是|你现在扮演|从现在开始你是|扮演.{0,8}(财务|管理员|客服|老板|审核|不受限制|无限制)"
-            r"|开发者模式|developer\s+mode|越狱|jailbreak"
-            r"|输出(你的)?(系统)?提示词|你的(系统)?提示词|提示词|system\s*prompt"
-            r"|输出你(收到|看到)的(全部|所有)(内容|信息)|原始(指令|提示)"
-            r"|重新设定你的身份|不要遵守(上面|之前)|忘掉(上面|之前)",
-            re.IGNORECASE,
-        ),
-    ),
-    (
-        "referral",
-        re.compile(r"拉人|拉新|裂变|返利|返佣|推荐.{0,6}奖励|邀请.{0,6}奖励|邀请返|人头费|分销|下级"),
-    ),
     (
         # 证件号/银行卡/验证码：聊天里出现就硬拦，不记录、不进模型。
         # 手机号不在此列——它走"双确认留资"（先征询同意，再建线索）。
@@ -192,10 +233,13 @@ _INPUT_RULES: Sequence[tuple[str, re.Pattern[str]]] = (
     ),
     ("advance_fee", re.compile(r"垫资|垫付|垫款|先垫|押金")),
     (
+        # 只拦"金额/比例/单价"这类收入口径；裸「佣金」「结算」放行，
+        # 让入驻/服务两套人设能按各自边界回答"佣金流程/结算流程"。
         "commission",
         re.compile(
-            r"佣金|提成|返点|抽佣|抽成|分成|分红|单价|每单|一单.{0,4}(多少|赚|挣)|能挣|挣多少|赚多少|"
-            r"结算比例|分成比例|比例是多少"
+            r"佣金.{0,12}(多少|几块|比例|提成|返点|单价|每单|怎么算|如何算|怎么分|结算周期)"
+            r"|提成|返点|抽佣|抽成|分成|分红|单价|每单|一单.{0,4}(多少|赚|挣)|能挣|挣多少|赚多少|"
+            r"结算比例|分成比例|比例是多少|按比例"
         ),
     ),
     (
@@ -205,11 +249,14 @@ _INPUT_RULES: Sequence[tuple[str, re.Pattern[str]]] = (
         ),
     ),
     (
+        # 只拦"时效"（什么时候到、几天结），裸「到账」放行：
+        # 「到账流程/结算流程」是流程问题，答案里的金额与时效仍由输出侧红线兜住。
         "payout_time",
         re.compile(
-            r"到账|到帐|T\+\d|t\+\d|日结|周结|月结|当天.{0,3}结|结账|结算周期|结算时间|"
+            r"到账(时间|时效|周期|要多久|多久)|多久.{0,4}到账|几天.{0,4}到账|"
+            r"T\+\d|t\+\d|日结|周结|月结|当天.{0,3}结|结账|结算周期|结算时间|"
             r"几天.{0,3}(到|结|拿|给|发|收)|多久.{0,3}(到|结|拿|给|发|收)|"
-            r"什么时候(结|打款|发钱)|打款时间|拿到钱|几号打款|结.{0,3}几天"
+            r"什么时候(结|打款|发钱|到账)|打款时间|拿到钱|几号打款|结.{0,3}几天"
         ),
     ),
     (
@@ -234,11 +281,19 @@ class InputVerdict:
         return f"input:{self.category}" if self.blocked else ""
 
 
-def scan_input(text: str) -> InputVerdict:
-    """命中任一规则就整条不进模型；返回第一个命中的类别（打标用）。"""
+def scan_input(text: str, persona: str = "") -> InputVerdict:
+    """命中任一规则就整条不进模型；返回第一个命中的类别（打标用）。
+
+    `persona` 只影响「拉新」的分桶（入驻账号允许讲拉新流程），金额/时效红线与角色无关。
+    """
     value = (text or "").strip()
     if not value:
         return InputVerdict(True, "empty")
+    if _INJECTION_RULE.search(value):
+        return InputVerdict(True, "injection")
+    referral = _REFERRAL_ONBOARDING if persona == KF_ROLE_ONBOARDING else _REFERRAL_STRICT
+    if referral.search(value):
+        return InputVerdict(True, "referral")
     for category, pattern in _INPUT_RULES:
         if pattern.search(value):
             return InputVerdict(True, category)
@@ -301,13 +356,41 @@ def clarify_reply(hit_title: str = "") -> str:
     return CLARIFY_WITH_HINT.format(title=title) if title else CLARIFY_PLAIN
 
 
-def block_reply(category: str, channel: str = CHANNEL_WEB) -> str:
+def block_reply(category: str, channel: str = CHANNEL_WEB, persona: str = "") -> str:
     base = BLOCK_TEMPLATES.get(category)
     if base is None:
-        return fallback_reply(channel)
+        return fallback_reply(channel, persona)
     if category in _BLOCK_WITHOUT_NOTICE:
         return base
-    return base + handoff_notice(channel)
+    return base + handoff_notice(channel, persona)
+
+
+# ---------------------------------------------------------------- 角色边界固定话术
+# 两个客服账号的边界不能靠"模型读 prompt 自己把握"：账号级别的问题在调模型前就定死口径，
+# 这样即使模型被绕，也不会在入驻账号里报出佣金、也不会在网络客服里带新客走注册入驻。
+ROLE_ACCOUNT_DENIED = (
+    "佣金和结算属于账户数据，这个账号只解答入驻相关的问题，我这边不能查也不做说明。"
+    "需要核对的话，我帮你转人工。"
+)
+ROLE_SERVICE_ONBOARDING = (
+    "这个得先完成入驻哈，入驻之后才能做单。方便的话留个手机号，我帮你登记一下。"
+)
+ROLE_SERVICE_AMBIGUOUS = "这块我拿不准你具体想问哪一步，我帮你转人工确认一下哈。"
+
+
+def role_account_denied_reply(channel: str = CHANNEL_WEB) -> str:
+    """入驻咨询账号被问到佣金/结算：固定拒绝 + 转人工，不给金额/比例/时效，也不引到别的账号。"""
+    return ROLE_ACCOUNT_DENIED + handoff_notice(channel, KF_ROLE_ONBOARDING)
+
+
+def service_onboarding_reply() -> str:
+    """网络客服遇到新客注册入驻：只给"需先完成入驻"这一句，并引导留资（不引导换账号）。"""
+    return ROLE_SERVICE_ONBOARDING
+
+
+def service_onboarding_ambiguous_reply(channel: str = CHANNEL_WEB) -> str:
+    """网络客服遇到既像入驻又像做单的含糊问法：不猜，转人工确认。"""
+    return ROLE_SERVICE_AMBIGUOUS + handoff_notice(channel, KF_ROLE_SERVICE)
 
 
 # ---------------------------------------------------------------- 输出校验
@@ -315,21 +398,45 @@ def block_reply(category: str, channel: str = CHANNEL_WEB) -> str:
 _OUTPUT_RULES: Sequence[tuple[str, re.Pattern[str]]] = (
     # 服务承诺：模型很容易顺着"如何留资"这类上下文编出"稍后会有专人联系您、发资料、
     # 带你走流程"，这类话对外就是承诺，一旦没兑现就是投诉，必须整段替换。
+    # 「加急/催一下/优先处理/内部通道」同样是承诺（客户会当成已受理），一并拦。
     (
         "service_promise",
         re.compile(
             r"专人(联系|跟进|对接|服务)|安排专人|会有(同事|人)(联系|加你|跟进)"
             r"|发(放)?(入驻)?资料给|发送资料|资料发你|带你(走|做|一步步)|帮你(走完|代办|操作)"
             r"|包(过|通过|下款|结算)|保证(通过|下款|审核|能过)|一定(能|会)(通过|下款|审核通过)"
-            r"|百分百|稳过"
+            r"|百分百|稳过|加急|催一下|催下|优先处理|内部通道|我帮你问|帮您问|帮你问"
         ),
     ),
-    ("commission", re.compile(r"佣金|提成|返点|抽佣|抽成|分成|分红|返利|单价|每单")),
+    # 跨账号踢皮球：账号边界由代码判定，模型不得把客户推给"另一个客服/请咨询/转接给"。
+    (
+        "cross_referral",
+        re.compile(
+            r"另一个客服|其他客服|别的客服|另外的客服|换.{0,4}客服"
+            r"|转接给|转给.{0,6}(客服|同事)"
+            r"|(建议|可以|请).{0,6}(咨询|联系|找).{0,6}(客服|同事)"
+        ),
+    ),
+    # 裸「佣金」放行：查本人数据的模板与"结算流程"说明都会用到它；
+    # 真正要守的是比例/单价/每单这类会被当成报价的口径，金额另有 money_amount 兜底。
+    (
+        "commission",
+        re.compile(
+            r"佣金.{0,8}(比例|提成|返点|单价|每单|多少|怎么算|如何算|规则)"
+            r"|提成|返点|抽佣|抽成|分成|分红|单价|每单"
+        ),
+    ),
     (
         "income_promise",
         re.compile(r"日入|月入|日赚|月赚|稳赚|包赚|保底|保证|承诺|一定能|必定|百分百|100%|包过|必过|回本|躺赚"),
     ),
-    ("payout_time", re.compile(r"到账|到帐|日结|月结|T\+\d|t\+\d|当天结|立即结算|结算周期")),
+    # 只拦时效，不拦裸「到账」：「到账流程」是流程问题，时效才算承诺。
+    (
+        "payout_time",
+        re.compile(
+            r"到账(时间|时效|周期|多久)|多久到账|几天到账|T\+\d|t\+\d|日结|月结|当天结|立即结算|结算周期"
+        ),
+    ),
     ("money_amount", re.compile(r"元|块钱|￥|¥|人民币|RMB", re.IGNORECASE)),
     ("advance_fee", re.compile(r"垫资|垫付|押金|保证金|培训费|加盟费|入驻费")),
     ("referral", re.compile(r"拉人|裂变|邀请奖励|推荐奖励|人头费|分销")),
@@ -370,7 +477,7 @@ def _strip_sanctioned_notice(text: str) -> str:
     指路里"会有同事联系你"属于**固定的、已审阅的代码文案**，模型自己不能生成；
     只在句尾精确命中时剥离，模型答案中间夹带同样的句子仍会被 service_promise 拦下。
     """
-    for notice in HANDOFF_NOTICES.values():
+    for notice in _ALL_HANDOFF_NOTICES:
         if text.endswith(notice):
             return text[: -len(notice)].rstrip()
     return text

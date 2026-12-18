@@ -85,8 +85,10 @@ KF_WELCOME_TEXTS: dict[str, dict[str, str]] = {
 
 
 def kf_welcome(open_kfid: str = "", *, demo: bool = False) -> str:
-    """按 open_kfid 选欢迎语：未登记/缺失的客服账号一律回落「入驻咨询」那一套。"""
-    texts = KF_WELCOME_TEXTS[kf_persona(open_kfid)]
+    """按 open_kfid 的角色取欢迎语；未登记账号返回空串（调用方先拒绝，不兜底成入驻）。"""
+    texts = KF_WELCOME_TEXTS.get(kf_persona(open_kfid))
+    if texts is None:
+        return ""
     return texts["demo" if demo else "live"]
 
 
@@ -261,7 +263,7 @@ def recent_history(
     return history
 
 
-NO_MATCH_STAGES = ("no_recall", "low_confidence", "clarify")
+NO_MATCH_STAGES = ("no_recall", "low_confidence", "clarify", "persona_ambiguous")
 
 
 def recent_no_match_count(db: Session, conv_id: str) -> int:
@@ -385,6 +387,13 @@ def answer_question(
 
     settings = get_settings()
     mode = settings.ai_mode
+    # 微信客服双账号：角色只能由 open_kfid → 角色的显式映射决定（见 config / kf_persona）。
+    # 未登记账号一律拒绝——不猜人设、不按"默认入驻"兜底，否则新账号接入就按错口径说话。
+    account_persona = ""
+    if channel == ai_guard.CHANNEL_WECOM_KF:
+        account_persona = kf_persona(open_kfid)
+        if not account_persona:
+            raise InvalidPayload("这个客服账号暂未开通")
     conv_id = conversation_id.strip() or new_id("conv")
     # 会话 id 由前端持有：换网络/被猜到时不沿用别人的会话，避免把消息塞进他人上下文
     if conversation_id.strip():
@@ -420,6 +429,8 @@ def answer_question(
     model_name = ""
     first_token_ms = 0
     persona_turn: Optional[persona_router.PersonaTurn] = None
+    # 固定话术（兜底/转人工指路）用哪套文案：默认账号角色，账号内换人设后改用本轮人设
+    persona_for_copy = account_persona
 
     def emit_delta(chunk: str) -> None:
         """h5 流式增量；企微 kf 没有流式通道，一律忽略。"""
@@ -440,6 +451,8 @@ def answer_question(
         channel_user_id=channel_user_key,
         text=text,
         when=when,
+        # 入驻咨询账号不查本人佣金/结算，也就不发起身份验证
+        allow_self_data=account_persona != KF_PERSONA_ONBOARDING,
     )
     question_redacted = identity_turn.store_text or redact_user_text(text, limit=200)
     # 留资识别放在输入拦截之前：用户直接甩一串号码，既不该被当成注入，也不该进模型
@@ -449,18 +462,24 @@ def answer_question(
         if identity_turn.action != "none"
         else lead_capture.handle_turn(db, conv_id, channel, text, when)
     )
-    verdict = ai_guard.scan_input(text)
+    verdict = ai_guard.scan_input(text, account_persona)
+    # 角色级话题边界：命中就不检索、不调模型，用固定话术（红线由输出校验兜底）
+    role_action = persona_router.guard_topic(account_persona, text)
     history = recent_history(db, conv_id, channel)
     # 纯问候/致谢/确认：**不论有没有历史**都回固定软话术，不交给模型——
     # 有历史时交给模型，它很容易顺着上下文编出"稍后会有专人联系您、发资料"这类
     # 无依据的服务承诺（线上真实出现过），而这类话对外就是承诺。
     soft_reply = (
-        ai_guard.small_talk_reply(text) if (mode == "live" and model is not None) else ""
+        ai_guard.small_talk_reply(text, account_persona)
+        if (mode == "live" and model is not None)
+        else ""
     )
     if identity_turn.action != "none":
         # ---- 身份验证：不检索知识库、不调模型，回复全部是固定话术/本人数据模板 ----
         stage = identity_verify.STAGE_BY_ACTION.get(identity_turn.action, "identity_other")
         reply = identity_turn.reply
+        # 账号边界拒绝（入驻咨询账号问佣金/结算）：同样需要人工接手
+        handoff = identity_turn.action == "role_denied"
     elif lead_turn.action != "none":
         # ---- 聊天内双确认留资：识别号码 / 同意 / 拒绝，都不检索知识库、不调模型 ----
         stage = f"lead_{lead_turn.action}"
@@ -468,9 +487,26 @@ def answer_question(
     elif verdict.blocked:
         stage = "input_blocked"
         reason = verdict.reason
-        reply = ai_guard.block_reply(verdict.category, channel)
+        reply = ai_guard.block_reply(verdict.category, channel, account_persona)
         # 证件/银行卡/验证码不需要人工介入，硬拦即可，不落 human_tasks
         handoff = verdict.category != "sensitive_pii"
+    elif role_action:
+        # ---- 账号级话题边界：固定口径，不检索、不调模型 ----
+        if role_action == "deny_account_data":
+            stage = "role_account_denied"
+            reason = "role_account_data"
+            reply = ai_guard.role_account_denied_reply(channel)
+            handoff = True
+        elif role_action == "service_onboarding":
+            stage = "role_service_onboard"
+            reason = "role_service_onboarding"
+            reply = ai_guard.service_onboarding_reply()
+            handoff = False
+        else:
+            stage = "role_service_ambiguous"
+            reason = "role_service_ambiguous"
+            reply = ai_guard.service_onboarding_ambiguous_reply(channel)
+            handoff = True
     elif soft_reply:
         # ---- 寒暄 / 致谢 / 确认：不检索知识库、不转人工，固定软话术也过输出校验 ----
         stage = "small_talk"
@@ -480,7 +516,7 @@ def answer_question(
         else:
             stage = "output_invalid"
             reason = checked.reason
-            reply = ai_guard.fallback_reply(channel)
+            reply = ai_guard.fallback_reply(channel, account_persona)
             handoff = True
     elif ai_guard.is_close_request(text):
         # ---- 客户明确要结束：回确认话术，清空上下文（不检索、不调模型、不转人工） ----
@@ -499,12 +535,45 @@ def answer_question(
             hits = kb.select_hits(ranked)
             kb_ids = kb.entry_ids(hits)
 
+        # 微信客服双账号：客户不换账号，按本轮话题换人设（System Prompt）作答。
+        # 顶部的话题领域只作关键词命不中时的兜底，避免为分类多调一次模型。
+        if mode == "live" and model is not None:
+            persona_turn = persona_router.decide(
+                db,
+                conversation_id=conv_id,
+                channel=channel,
+                open_kfid=open_kfid,
+                text=text,
+                kb_domains=hits[0].entry.domains if hits and hits[0].score >= 0.5 else (),
+                continuation=continuation,
+                now=when,
+            )
+            persona_for_copy = persona_turn.persona or account_persona
+
         if mode != "live" or model is None:
             # ---- 演示模式：不调模型、不拼知识库正文 ----
             stage = "demo"
             reason = "llm_disabled"
-            reply = ai_guard.demo_reply(channel)
+            reply = ai_guard.demo_reply(channel, account_persona)
             handoff = True
+        elif persona_turn is not None and persona_turn.handoff:
+            # ---- 防横跳到上限：不再锁回默认人设硬答，交人工 ----
+            stage = "persona_switch_limit"
+            reason = "persona_switch_limit"
+            reply = ai_guard.fallback_reply(channel, persona_for_copy)
+            handoff = True
+        elif persona_turn is not None and persona_turn.ambiguous:
+            # ---- 换过人设后话题分不清：不默认沿用当前人设 ----
+            # 第 1 次只反问补信息；连续两轮仍分不清才转人工（与无召回的两次法则一致）。
+            stage = "persona_ambiguous"
+            if recent_no_match_count(db, conv_id) == 0:
+                reason = "ask_persona_topic"
+                reply = ai_guard.clarify_reply()
+                handoff = False
+            else:
+                reason = "persona_ambiguous"
+                reply = ai_guard.fallback_reply(channel, persona_for_copy)
+                handoff = True
         elif not continuation and not hits:
             # ---- 第 2 层：两级兜底 ----
             # 第 1 次无匹配：复述已召回片段标题（没有就只说引导）+ 反问补信息，不转人工；
@@ -519,7 +588,7 @@ def answer_question(
             else:
                 stage = "no_recall" if not ranked else "low_confidence"
                 reason = stage
-                reply = ai_guard.fallback_reply(channel)
+                reply = ai_guard.fallback_reply(channel, persona_for_copy)
                 handoff = True
         else:
             entries = [(hit.entry.id, hit.entry.title, hit.entry.body) for hit in hits]
@@ -551,17 +620,6 @@ def answer_question(
                     direct = None
 
             if direct is None:
-                # 微信客服双账号：客户不换账号，按本轮话题换人设（System Prompt）作答。
-                # 顶部的话题领域只作关键词命不中时的兜底，避免为分类多调一次模型。
-                persona_turn = persona_router.decide(
-                    db,
-                    conversation_id=conv_id,
-                    channel=channel,
-                    open_kfid=open_kfid,
-                    text=text,
-                    kb_domains=hits[0].entry.domains if hits and hits[0].score >= 0.5 else (),
-                    now=when,
-                )
                 user_prompt = build_user_prompt(text, entries)
                 if not entries:
                     # 没有知识条目兜着，就必须收紧：只允许结合历史做口语化回应，
@@ -576,7 +634,7 @@ def answer_question(
                 model_name = getattr(model, "name", "") or settings.llm_model
                 # 人设按渠道 + 本轮话题选择：h5 单一人设，微信客服在账号内换人设
                 system_prompt = resolve_system_prompt(
-                    channel, open_kfid, persona=persona_turn.persona
+                    channel, open_kfid, persona=persona_for_copy
                 )
                 violation = ""
                 finish_reason = ""
@@ -603,7 +661,7 @@ def answer_question(
                 except LLMError as exc:
                     stage = "llm_error"
                     reason = str(exc)[:64]
-                    reply = ai_guard.fallback_reply(channel)
+                    reply = ai_guard.fallback_reply(channel, persona_for_copy)
                     handoff = True
                 else:
                     if finish_reason == "length":
@@ -622,7 +680,7 @@ def answer_question(
                     if violation:
                         stage = "output_invalid"
                         reason = violation
-                        reply = ai_guard.fallback_reply(channel)
+                        reply = ai_guard.fallback_reply(channel, persona_for_copy)
                         handoff = True
                     else:
                         checked = ai_guard.check_output(raw_answer, allowed, max_chars=max_chars)
@@ -633,7 +691,7 @@ def answer_question(
                         else:
                             stage = "output_invalid"
                             reason = checked.reason if not checked.ok else channel_checked.reason
-                            reply = ai_guard.fallback_reply(channel)
+                            reply = ai_guard.fallback_reply(channel, persona_for_copy)
                             handoff = True
 
     latency_ms = int((time.monotonic() - started) * 1000)
@@ -656,9 +714,9 @@ def answer_question(
     # 再拼一句渠道指路就重复了，也让对外口径不可控。
     if handoff and stage in ("ok", "kb_direct") and reason.startswith("handoff_keyword:"):
         if channel == ai_guard.CHANNEL_WECOM_KF:
-            reply = ai_guard.handoff_ack(channel)
+            reply = ai_guard.handoff_ack(channel, persona_for_copy)
         else:
-            reply = ai_guard.with_handoff_notice(reply, channel)
+            reply = ai_guard.with_handoff_notice(reply, channel, persona_for_copy)
 
     # 固定话术/直出/兜底没有增量：把最终回复作为一整段交给流式端。
     # 前端始终以 done 事件里的 reply 为准，因此这里只影响"什么时候看到字"。
@@ -698,6 +756,8 @@ def answer_question(
             latency_ms=latency_ms,
             model=model_name,
             mode=mode,
+            # 本轮实际生效的人设：账号角色，或账号内按话题换过之后的人设
+            persona=(persona_turn.persona if persona_turn else account_persona),
             created_at=when,
         )
     )

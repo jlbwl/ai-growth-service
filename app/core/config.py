@@ -26,6 +26,50 @@ def _parse_key_map(raw_value: str) -> Dict[str, str]:
     return {str(k): str(v) for k, v in parsed.items() if isinstance(v, str) and v}
 
 
+KF_ROLE_ONBOARDING = "onboarding"
+KF_ROLE_SERVICE = "service"
+KF_ROLES: tuple[str, ...] = (KF_ROLE_ONBOARDING, KF_ROLE_SERVICE)
+
+
+def _parse_role_map(raw_value: str) -> Dict[str, str]:
+    """解析 `{"open_kfid":"onboarding"}`；容忍外层引号，坏 JSON 返回空（由校验报错）。"""
+    raw = (raw_value or "").strip()
+    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in "'\"":
+        raw = raw[1:-1]
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    return {
+        str(key).strip(): str(value).strip()
+        for key, value in parsed.items()
+        if str(key).strip()
+    }
+
+
+def _validate_kf_roles(roles: Dict[str, str]) -> str:
+    """角色映射必须"恰好各一个"：缺角色、角色不认识、同一角色映射多个账号都算配置错误。"""
+    if not roles:
+        return "未配置客服账号角色映射（WECOM_KF_ROLE_MAP）"
+    unknown = sorted({role for role in roles.values() if role not in KF_ROLES})
+    if unknown:
+        return f"存在未知角色：{','.join(unknown)}"
+    counts: Dict[str, int] = {}
+    for role in roles.values():
+        counts[role] = counts.get(role, 0) + 1
+    duplicated = sorted(role for role, count in counts.items() if count > 1)
+    if duplicated:
+        return f"角色重复映射多个客服账号：{','.join(duplicated)}"
+    missing = [role for role in KF_ROLES if counts.get(role, 0) == 0]
+    if missing:
+        return f"缺少角色：{','.join(missing)}"
+    return ""
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
@@ -62,11 +106,13 @@ class Settings(BaseSettings):
     wecom_kf_secret: str = Field("", alias="WECOM_KF_SECRET")
     # 微信客服：默认客服账号（回调里也会带 open_kfid，这里只作主动发送的兜底）
     wecom_kf_open_kfid: str = Field("", alias="WECOM_KF_OPEN_KFID")
-    # 「金卢比网络客服」账号的 open_kfid：命中它走业务答疑人设；
-    # 其余（含未知/缺失）一律回落到默认的「金卢比-入驻咨询」人设。
-    wecom_kf_open_kfid_service: str = Field(
-        "wkEwGLbAAAwzwb-OQ-hEe_qIZgxbPLAg", alias="WECOM_KF_OPEN_KFID_SERVICE"
-    )
+    # 旧字段（单账号）：「金卢比网络客服」的 open_kfid。**不再有默认值**，
+    # 且只在 WECOM_KF_ROLE_MAP 为空时用于合成角色映射；新部署请直接配 ROLE_MAP。
+    wecom_kf_open_kfid_service: str = Field("", alias="WECOM_KF_OPEN_KFID_SERVICE")
+    # 微信客服双账号 → 角色，显式映射（JSON）：{"wkA":"onboarding","wkB":"service"}。
+    # 为什么必须显式：以前是"等于 B 就归服务，否则归入驻"的兜底，新客服账号一接入就被
+    # 当成入驻咨询账号，口径全错且没有告警。现在未知 kfid 一律拒绝处理（见 kf_persona）。
+    wecom_kf_role_map: str = Field("", alias="WECOM_KF_ROLE_MAP")
     # 转人工时指定的接待人员 userid；留空则转入"待接入池"排队，由工作台分派
     wecom_kf_handoff_servicer: str = Field("", alias="WECOM_KF_HANDOFF_SERVICER")
     # 总开关：人工接管后超过该秒数"无任何互动"（客户消息或接待人员消息）则交还 AI；<=0 关闭
@@ -90,7 +136,7 @@ class Settings(BaseSettings):
     wecom_kf_persona_sticky_seconds: int = Field(
         1800, alias="WECOM_KF_PERSONA_STICKY_SECONDS"
     )
-    # 防横跳：同一会话人设切换次数上限，超过就锁回本账号默认人设继续答疑；<=0 关闭
+    # 防横跳：同一会话人设切换次数上限，超过就转人工（不再锁回默认人设硬答）；<=0 关闭
     wecom_kf_persona_max_switches: int = Field(
         2, alias="WECOM_KF_PERSONA_MAX_SWITCHES"
     )
@@ -176,6 +222,34 @@ class Settings(BaseSettings):
         key_id = self.promo_internal_key_id or next(iter(keys))
         secret = keys.get(key_id) or next(iter(keys.values()))
         return key_id, secret
+
+    @property
+    def wecom_kf_roles(self) -> Dict[str, str]:
+        """open_kfid → 角色（onboarding / service）。
+
+        来源优先级：`WECOM_KF_ROLE_MAP` > 旧的单账号字段（仅在 ROLE_MAP 为空时合成，
+        让存量部署不改配置也能起来）。ROLE_MAP 写了但解析不出来，**不回退**旧字段——
+        配置写错就按错误处理（由 `wecom_kf_roles_error` 报出来）。未知 kfid 不在这里兜底。
+        """
+        raw = (self.wecom_kf_role_map or "").strip()
+        if raw:
+            return _parse_role_map(raw)
+        legacy: Dict[str, str] = {}
+        onboarding = (self.wecom_kf_open_kfid or "").strip()
+        service = (self.wecom_kf_open_kfid_service or "").strip()
+        if onboarding:
+            legacy[onboarding] = KF_ROLE_ONBOARDING
+        if service:
+            legacy[service] = KF_ROLE_SERVICE
+        return legacy
+
+    @property
+    def wecom_kf_roles_error(self) -> str:
+        """映射校验结果：空串=通过。启动时（wecom_kf_ready）不通过直接拒绝启动。"""
+        raw = (self.wecom_kf_role_map or "").strip()
+        if raw and not _parse_role_map(raw):
+            return "WECOM_KF_ROLE_MAP 不是合法的 JSON 对象"
+        return _validate_kf_roles(self.wecom_kf_roles)
 
     @property
     def wecom_configured(self) -> bool:

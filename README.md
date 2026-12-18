@@ -174,18 +174,27 @@ python -m scripts.backfill_events --apply --mapping order_phone_hash.json
 结论：**微信客服不支持跨账号转接**，只能在同一账号内指派接待人员。因此不做"请去找另一个客服"，
 改成客户留在当前对话框、由当前账号换人设作答：
 
-1. 收到消息先判话题：`persona_router.classify` 关键词优先（入驻类 / 业务做单类），
+0. 账号 → 角色只认**显式映射** `WECOM_KF_ROLE_MAP`（形如
+   `{"wkA":"onboarding","wkB":"service"}`，必须恰好各一个）：未登记的 `open_kfid`
+   直接标 failed `unknown_kfid`（不回话、不建会话），`wecom_kf_ready` 时映射不合法
+   **启动即失败**——以前"不等于 B 就归入驻"的兜底会让新账号静默按错口径说话；
+1. 角色级话题在调模型前硬判定（`persona_router.guard_topic`）：
+   入驻咨询账号问佣金/结算 → 固定拒绝 + 转人工；网络客服问注册入驻 → 只回
+   "需先完成入驻"+ 引导留资（含做单词的含糊问法转人工）；三种固定话术在 `ai_guard`；
+2. 收到消息再判话题：`persona_router.classify_detail` 关键词优先（入驻类 / 业务做单类），
    一个都没命中才用本次命中知识条目的 `domains` 兜底——不额外调一次模型分类；
-2. 话题与本账号人设不一致时，**本轮 System Prompt 换成另一套人设**（`resolve_system_prompt(..., persona=)`），
+3. 话题与本账号人设不一致时，**本轮 System Prompt 换成另一套人设**（`resolve_system_prompt(..., persona=)`），
    客户不切账号、不点任何东西；
-3. 首次切换补一句过渡话术 `persona_router.TRANSITION_LEAD`（"这个问题我这边也能答，稍等哈～"），
+4. 首次切换补一句过渡话术 `persona_router.TRANSITION_LEAD`（"这个问题我这边也能答，稍等哈～"），
    只在这一轮真的作答（`stage=ok`）时拼一次，同一话题不重复；
-4. 粘性窗口 `WECOM_KF_PERSONA_STICKY_SECONDS`（默认 1800s）：窗口内模糊追问不重新判人设，
+5. 粘性窗口 `WECOM_KF_PERSONA_STICKY_SECONDS`（默认 1800s）：窗口内模糊追问不重新判人设，
    到期回落本账号默认人设；
-5. 防横跳：同一会话切换次数超过 `WECOM_KF_PERSONA_MAX_SWITCHES`（默认 2）就锁回本账号默认人设
-   继续正常答疑——不甩人工、也不提示"正在转接"。
+6. 防横跳：切换次数超过 `WECOM_KF_PERSONA_MAX_SWITCHES`（默认 2）**转人工**
+   （`stage=persona_switch_limit`），不再锁回默认人设硬答；已经在用"换过的人设"时遇到
+   平局/分类失败也不默认沿用：先反问，连续两轮仍分不清（`stage=persona_ambiguous`）转人工。
 
 状态存在 `conversations.persona / persona_switched_at / persona_switches`（迁移 `0013_kf_persona`），
+本轮实际生效的人设同时落在 `ai_traces.persona`（迁移 `0015_ai_trace_persona`），
 结束会话/交还 AI 时一起清空。红线与其它渠道完全一致：四层防线、数字白名单、`收单前可撤回`、
 渠道话术校验（`check_channel_output`）、身份验证流程、服务承诺禁令都照旧生效。
 

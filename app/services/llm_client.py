@@ -120,11 +120,15 @@ SYSTEM_PROMPT_SERVICE = f"""你是"金卢比网络客服"的专属 AI 助手，�
 
 
 def kf_persona(open_kfid: str = "") -> str:
-    """按 open_kfid 判定客服账号人设：只有「金卢比网络客服」走业务答疑，其余为入驻咨询。"""
-    service_kfid = (get_settings().wecom_kf_open_kfid_service or "").strip()
-    if service_kfid and (open_kfid or "").strip() == service_kfid:
-        return KF_PERSONA_SERVICE
-    return KF_PERSONA_ONBOARDING
+    """按 open_kfid 查角色：只认显式映射，未登记账号返回空串（不猜、不兜底）。
+
+    "不等于 B 就归入驻"的旧逻辑会让任何新接入的客服账号都按入驻口径说话，
+    所以角色必须由 `WECOM_KF_ROLE_MAP` 明确指定；空串交给调用方拒绝处理。
+    """
+    kfid = (open_kfid or "").strip()
+    if not kfid:
+        return ""
+    return get_settings().wecom_kf_roles.get(kfid, "")
 
 
 def resolve_system_prompt(channel: str = "", open_kfid: str = "", persona: str = "") -> str:
@@ -132,7 +136,8 @@ def resolve_system_prompt(channel: str = "", open_kfid: str = "", persona: str =
 
     - 只有 `wecom_kf` 分账号；站内 h5 等其它渠道始终用单一 SYSTEM_PROMPT；
     - `persona` 由 `persona_router` 给出：客户不换账号，只按本轮话题换人设；
-    - 没有 `persona` 时按 open_kfid 回落（「金卢比网络客服」= 业务答疑，其余 = 入驻咨询）。
+    - 没有 `persona` 时按 open_kfid 查角色映射；未登记账号正常到不了这里
+      （`wecom_kf_flow` 会先拒绝），真到了按最保守的入驻人设处理。
     """
     if channel != "wecom_kf":
         return SYSTEM_PROMPT

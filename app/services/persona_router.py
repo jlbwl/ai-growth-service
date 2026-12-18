@@ -11,8 +11,10 @@
 1. 意图：关键词优先；一个都没命中，再用本次命中知识条目的领域兜底（不额外调模型，省一次计费）；
 2. 粘性：切换后 `WECOM_KF_PERSONA_STICKY_SECONDS`（默认 30 分钟）内延续该人设，
    模糊追问不会让同一句话被两套人设反复解读；窗口到期回落本账号默认人设；
-3. 防横跳：同一会话切换次数超过 `WECOM_KF_PERSONA_MAX_SWITCHES`（默认 2 次）就锁回
-   本账号默认人设继续答疑——既不甩给人工，也不提示"正在转接"。
+3. 防横跳：同一会话切换次数超过 `WECOM_KF_PERSONA_MAX_SWITCHES`（默认 2 次）就转人工
+   （不再"锁回默认硬答"——来回换说明话题本身分不清，继续答容易两边口径都不对）；
+   另外，已经在用"换过的人设"时遇到平局/分类失败，也不默认沿用：先反问，
+   连续两轮仍分不清再转人工。账号默认人设下的平局不算歧义（那就是本账号的职责范围）。
 """
 
 from __future__ import annotations
@@ -85,37 +87,81 @@ _SERVICE_PATTERNS = tuple(
 _ONBOARDING_DOMAINS = frozenset({"onboard", "register"})
 _SERVICE_DOMAINS = frozenset({"submit", "settlement", "receive"})
 
+# ---------------------------------------------------------------- 角色级话题边界
+# 两个账号的职责在账号层面是排他的，不能只靠 System Prompt：
+# - 入驻咨询账号：任何佣金/结算/收入口径都不给（查不了、也不解释）；
+# - 网络客服：不做新客注册入驻引导，只回"需先完成入驻"并引导留资。
+# 命中即固定话术，不检索知识库、不调模型（见 ai_chat 的 role_* 分支）。
+_ACCOUNT_DATA = re.compile(
+    r"佣金|结算|提成|返点|收益|收入|到账|打款|做单记录|交单记录|收款记录|结算明细"
+)
+# 网络客服侧只收口径明确的"注册入驻"说法；「培训/材料」这类老会员也会问的词不收，
+# 否则会把正常业务答疑误判成新客。
+_SERVICE_ONBOARDING_REQUEST = re.compile(
+    r"注册|入驻|开户|资质|营业执照|准入|怎么加入|怎么开始|新用户|新人|拉新"
+)
 
-def classify(text: str, kb_domains: Iterable[str] = ()) -> str:
-    """判断这句话属于哪套人设的话题：关键词优先，命不中再看知识库命中领域。
 
-    返回 `onboarding` / `service`；两边都像、都不像、或平局时返回空串（= 不改人设）。
+def guard_topic(persona: str, text: str) -> str:
+    """账号级话题硬判定：返回动作码，空串表示交给正常答疑。
+
+    - `deny_account_data`：入驻咨询账号被问到佣金/结算 —— 固定拒绝 + 转人工；
+    - `service_onboarding`：网络客服遇到新客注册入驻 —— 只回"需先完成入驻"+ 引导留资；
+    - `service_ambiguous`：同一句里既像入驻又像做单 —— 不猜，转人工。
     """
+    value = (text or "").strip()
+    if not value or not persona:
+        return ""
+    if persona == KF_PERSONA_ONBOARDING:
+        return "deny_account_data" if _ACCOUNT_DATA.search(value) else ""
+    if persona == KF_PERSONA_SERVICE:
+        if not _SERVICE_ONBOARDING_REQUEST.search(value):
+            return ""
+        if any(pattern.search(value) for pattern in _SERVICE_PATTERNS):
+            return "service_ambiguous"
+        return "service_onboarding"
+    return ""
+
+
+def classify_detail(text: str, kb_domains: Iterable[str] = ()) -> tuple[int, int]:
+    """返回 (入驻命中数, 业务命中数)：关键词优先，都没命中时用知识库领域各记 1 分。"""
     value = (text or "").strip()
     onboarding = sum(1 for p in _ONBOARDING_PATTERNS if p.search(value))
     service = sum(1 for p in _SERVICE_PATTERNS if p.search(value))
     if onboarding or service:
-        if onboarding == service:
-            return ""
-        return KF_PERSONA_ONBOARDING if onboarding > service else KF_PERSONA_SERVICE
+        return onboarding, service
 
     domains = set(kb_domains)
-    has_onboarding = bool(domains & _ONBOARDING_DOMAINS)
-    has_service = bool(domains & _SERVICE_DOMAINS)
-    if has_onboarding == has_service:
+    return (
+        1 if domains & _ONBOARDING_DOMAINS else 0,
+        1 if domains & _SERVICE_DOMAINS else 0,
+    )
+
+
+def classify(text: str, kb_domains: Iterable[str] = ()) -> str:
+    """判断这句话属于哪套人设的话题：关键词优先，命不中再看知识库命中领域。
+
+    返回 `onboarding` / `service`；两边都像、都不像、或平局时返回空串（= 改人设失败）。
+    """
+    onboarding, service = classify_detail(text, kb_domains)
+    if onboarding == service:
         return ""
-    return KF_PERSONA_ONBOARDING if has_onboarding else KF_PERSONA_SERVICE
+    return KF_PERSONA_ONBOARDING if onboarding > service else KF_PERSONA_SERVICE
 
 
 @dataclass(frozen=True)
 class PersonaTurn:
-    """本轮实际使用的人设，以及要不要发过渡话术/写回会话。"""
+    """本轮实际使用的人设，以及要不要发过渡话术/写回会话/交人工。"""
 
     persona: str
     switched: bool = False
     switches: int = 0
     switched_at: Optional[datetime] = None
+    # 切换次数超限：这一轮不再由模型作答，交人工
     locked: bool = False
+    handoff: bool = False
+    # 平局/分类失败且当前用的是"换过的人设"：先反问，连续两轮再转人工
+    ambiguous: bool = False
 
 
 def decide(
@@ -126,13 +172,22 @@ def decide(
     open_kfid: str,
     text: str,
     kb_domains: Sequence[str] = (),
+    continuation: bool = False,
     now: Optional[datetime] = None,
 ) -> PersonaTurn:
-    """决定本轮用哪套人设作答（站内 h5 不参与，返回空人设）。"""
+    """决定本轮用哪套人设作答（站内 h5 不参与，返回空人设）。
+
+    `continuation=True` 表示这轮是"接着上一句"的指代/追问（如"那这个怎么弄"）：
+    话题词本来就判不出来，直接沿用当前人设，既不算歧义也不消耗切换次数。
+    """
     if channel != CHANNEL_KF:
         return PersonaTurn(persona="")
 
     default = kf_persona(open_kfid)
+    if not default:
+        # 未登记的客服账号：流程层会先拒绝，这里不猜角色
+        return PersonaTurn(persona="")
+
     when = now or now_cn()
     conv = db.get(Conversation, conversation_id) if conversation_id else None
     stored = (conv.persona or "") if conv is not None else ""
@@ -149,12 +204,29 @@ def decide(
             # 粘性窗口到期：回到本账号默认人设（这是自然回落，不计切换次数）
             current, switched_at = default, None
 
-    intent = classify(text, kb_domains)
-    if not intent or intent == current:
+    if continuation:
+        return PersonaTurn(persona=current, switches=switches, switched_at=switched_at)
+
+    onboarding, service = classify_detail(text, kb_domains)
+    if onboarding == service:
+        # 分不清哪套人设：默认人设下这就是本账号的职责范围，照常作答；
+        # 但如果当前用的是"换过的人设"，不能默认沿用（会拿 A 的边界答 B 的问题）。
+        return PersonaTurn(
+            persona=current,
+            switches=switches,
+            switched_at=switched_at,
+            ambiguous=current != default,
+        )
+
+    intent = KF_PERSONA_ONBOARDING if onboarding > service else KF_PERSONA_SERVICE
+    if intent == current:
         return PersonaTurn(persona=current, switches=switches, switched_at=switched_at)
     if limit > 0 and switches >= limit:
-        # 防横跳：来回切换已经到上限，锁回默认人设继续正常答疑
-        return PersonaTurn(persona=default, switches=switches, locked=True)
+        # 防横跳：来回换已到上限，这一轮交人工，不锁回默认硬答
+        return PersonaTurn(
+            persona=default, switches=switches, switched_at=switched_at,
+            locked=True, handoff=True,
+        )
     return PersonaTurn(
         persona=intent, switched=True, switches=switches + 1, switched_at=when
     )

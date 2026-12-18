@@ -790,7 +790,7 @@ def test_stream_endpoint_invalid_content_is_replaced(client, db_session, live_ll
     assert done["handoff"] is True
 
 
-def test_wecom_channel_never_streams(live_llm) -> None:
+def test_wecom_channel_never_streams(live_llm, kf_role_map) -> None:
     """企微 kf 没有流式通道：即使调用方给了 on_delta，也只能一次性 complete。"""
     from app.db.session import get_session_factory
     from app.services.ai_chat import answer_question
@@ -804,6 +804,7 @@ def test_wecom_channel_never_streams(live_llm) -> None:
             question="怎么交单",
             model=model,
             channel="wecom_kf",
+            open_kfid="wkTESTKF01",
             on_delta=received.append,
         )
     finally:

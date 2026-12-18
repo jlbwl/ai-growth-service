@@ -36,6 +36,14 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     from app.db.session import get_session_factory
     from app.services.kb_store import ensure_kb_seeded
 
+    settings = get_settings()
+    # 客服账号角色是"谁接待、按哪套边界说话"的唯一依据：配错就别启动。
+    # 以前是"不等于 B 就归入驻"的静默兜底，新账号接入后口径全错还没人发现。
+    if settings.wecom_kf_ready:
+        roles_error = settings.wecom_kf_roles_error
+        if roles_error:
+            raise RuntimeError(f"微信客服角色映射配置错误：{roles_error}")
+
     try:
         with get_session_factory()() as db:
             ensure_kb_seeded(db)
