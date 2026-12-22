@@ -254,9 +254,9 @@ def ensure(kb_data: kb.KnowledgeBase, embedder: Optional[EmbeddingClient] = None
 
 
 def rebuild(kb_data: kb.KnowledgeBase, embedder: Optional[EmbeddingClient] = None) -> IndexInfo:
-    """发布后强制重建（版本变化时 ensure 本就会重建；这里显式清缓存保证换了模型/维度也生效）。"""
+    """发布后强制重建：清掉所有旧版本缓存，保证 status()/健康检查只看当前生效索引。"""
     with _LOCK:
-        _CACHE.pop(kb_data.version, None)
+        _CACHE.clear()
     return ensure(kb_data, embedder=embedder).info
 
 

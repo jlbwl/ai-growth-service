@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
+from pathlib import Path
 
-from app.services import kb_store
+from app.services import kb_index, kb_store
 from tests.conftest import sign_internal
 
 BASE = "/internal/v1/kb"
@@ -105,6 +107,12 @@ def test_update_and_publish_flow(client) -> None:
     ).json()["data"]
     row = next(item for item in detail["entries"] if item["id"] == "kb-submit-01")
     assert row["body"] == "交单在用户端交单中心完成，平台收单前可撤回。"
+
+    # 发布必须触发向量索引重建：新版本号的索引文件落到 KB_INDEX_DIR，内存缓存同步切换
+    index_dir = Path(os.environ["KB_INDEX_DIR"])
+    assert (index_dir / f"index-{version}.faiss").is_file()
+    status = kb_index.status()
+    assert status is not None and status.version == version
 
 
 def test_update_rejects_forbidden_content(client) -> None:
