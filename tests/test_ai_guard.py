@@ -145,6 +145,47 @@ def test_output_rejects_cross_account_and_urgency_promises() -> None:
         assert not ai_guard.check_output(text, set()).ok, text
 
 
+def test_output_allows_own_human_handoff() -> None:
+    """指向我方人工的表述必须原样发出：兜底/拒答链路都靠它把客户交出去。"""
+    for text in (
+        "建议转接人工客服。",
+        "需要我帮你转人工吗？",
+        "这个需要人工核对，我帮你转人工。",
+        "建议联系人工客服确认一下。",
+        "转接给人工客服。",
+        "转接至人工同事。",
+        # 「怎么转人工」那条知识库正文：登记后转给自家对接同事，不是跨账号指路
+        "需要人工时，直接把问题留在这里，我们会登记并转给对接同事；如果只是流程问题，也可以继续问我。",
+        # 服务人设的欢迎语是自家账号自称，不是跨账号指路
+        "我是金卢比网络客服助手。",
+    ):
+        verdict = ai_guard.check_output(text, set())
+        assert verdict.ok, (text, verdict.reason)
+        assert ai_guard.check_output_prefix(text[:8], set()).ok, text
+
+
+def test_output_blocks_cross_account_pointing() -> None:
+    """跨账号指路仍要拦：不带「人工」限定就视为把客户推给另一个客服。"""
+    for text in (
+        "另一个客服会联系你。",
+        "建议您咨询入驻客服。",
+        "这块帮您转接给网络客服。",
+        "你去找网络客服那边问一下。",
+        "你去问一下入驻客服。",
+        "建议联系入驻咨询客服。",
+        "转接到别的同事。",
+        "转给另一位同事。",
+        "请咨询我们的客服。",
+        "网络客服那边会处理。",
+        "帮你换一个客服。",
+        # 标点前指路、后半句才出现「人工」不能豁免
+        "转给客服，人工会处理。",
+    ):
+        verdict = ai_guard.check_output(text, set())
+        assert not verdict.ok, text
+        assert verdict.reason == "blacklist:cross_referral", (text, verdict.reason)
+
+
 def test_role_fixed_replies_pass_guards_and_never_leak_accounts_or_numbers() -> None:
     denied = ai_guard.role_account_denied_reply(ai_guard.CHANNEL_WECOM_KF)
     replies = (

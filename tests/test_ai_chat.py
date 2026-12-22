@@ -252,6 +252,36 @@ def test_no_evidence_reply_passes_output_guard() -> None:
     assert ai_guard.check_channel_output(ai_guard.NO_EVIDENCE_REPLY, "wecom_kf").ok
 
 
+def test_human_handoff_wording_passes_but_cross_account_is_replaced(
+    client, db_session, live_llm, force_model_path
+) -> None:
+    """模型说"转接人工客服"必须原样发出；指向另一个客服仍整段换兜底。"""
+    stub = StubModel(answer="这个问题需要人工核对，建议转接人工客服。")
+    override_chat_model(stub)
+    try:
+        resp = _post(client, "怎么交单")
+    finally:
+        clear_chat_model()
+
+    data = resp.json()["data"]
+    assert data["reply"] == stub.answer
+    assert data["handoff"] is False
+    assert _traces(db_session)[0].guard_stage == "ok"
+
+    cross = StubModel(answer="这个我也不太清楚，建议您咨询入驻客服。")
+    override_chat_model(cross)
+    try:
+        resp = _post(client, "怎么交单")
+    finally:
+        clear_chat_model()
+
+    data = resp.json()["data"]
+    assert data["reply"] == ai_guard.FALLBACK_REPLY
+    trace = _traces(db_session)[-1]
+    assert trace.guard_stage == "output_invalid"
+    assert trace.blocked_reason == "blacklist:cross_referral"
+
+
 class _FailingEmbedder:
     """模拟 embedding 超时/鉴权失败：检索必须降级，不能 500。"""
 
