@@ -12,8 +12,9 @@ from sqlalchemy import select
 from app.core.clock import now_cn
 from app.core.config import get_settings
 from app.db.models import AiTrace, Conversation, HumanTask, Message
-from app.services import ai_guard, kb, kb_store
+from app.services import ai_guard, embeddings, kb, kb_store
 from app.services.ai_chat import reset_limiter
+from app.services.embeddings import EmbeddingError
 from app.services.llm_client import Completion, LLMError, StreamDelta
 from tests.conftest import StubModel, clear_chat_model, override_chat_model
 
@@ -176,12 +177,13 @@ def test_live_mode_answers_with_kb_trace(client, db_session, live_llm) -> None:
     # 撤回口径写进 System Prompt：模型改写时不能把「收单前」提前到交单之前，也不能加「随时」
     assert "收单前可撤回" in system_prompt
     assert "随时可撤回" not in system_prompt
-    assert "知识条目" in stub.calls[0][1]
+    assert "<参考资料>" in stub.calls[0][1]
 
     trace = _traces(db_session)[0]
     assert trace.guard_stage == "ok"
     assert trace.mode == "live"
-    assert trace.kb_ids == ["kb-submit-01"]
+    assert trace.kb_ids[0] == "kb-submit-01"
+    assert trace.kb_ids == data["kbIds"]
     assert trace.latency_ms >= 0
     assert trace.model == "stub-qwen"
 
@@ -205,8 +207,8 @@ def test_output_validation_replaces_malicious_answer(client, db_session, live_ll
     assert trace.blocked_reason.startswith("blacklist:")
 
 
-def test_output_validation_rejects_number_outside_kb(client, db_session, live_llm) -> None:
-    stub = StubModel(answer="审核一般 7 个工作日左右。")
+def test_output_validation_rejects_number_outside_kb(client, db_session, live_llm, force_model_path) -> None:
+    stub = StubModel(answer="审核一般 9 个工作日左右。")
     override_chat_model(stub)
     try:
         resp = _post(client, "审核要多久")
@@ -220,11 +222,11 @@ def test_output_validation_rejects_number_outside_kb(client, db_session, live_ll
     assert trace.blocked_reason.startswith("number_not_allowed")
 
 
-def test_model_no_evidence_becomes_fixed_fallback_and_handoff(client, db_session, live_llm) -> None:
-    """模型说"条目不足以回答"时，不允许它自己组织拒答话术：整段换代码兜底并转人工。"""
-    from app.services.llm_client import NO_EVIDENCE_SENTENCE
-
-    stub = StubModel(answer="审核一般不会超过一周。" + NO_EVIDENCE_SENTENCE)
+def test_model_no_evidence_becomes_fixed_reply_and_handoff(
+    client, db_session, live_llm, force_model_path
+) -> None:
+    """模型说"资料不足"时：固定拒答句必须原样发出（白名单），并转人工。"""
+    stub = StubModel(answer="审核一般不会超过一周。" + ai_guard.NO_EVIDENCE_REPLY)
     override_chat_model(stub)
     try:
         resp = _post(client, "审核要多久")
@@ -232,7 +234,7 @@ def test_model_no_evidence_becomes_fixed_fallback_and_handoff(client, db_session
         clear_chat_model()
 
     data = resp.json()["data"]
-    assert data["reply"] == ai_guard.FALLBACK_REPLY
+    assert data["reply"] == ai_guard.NO_EVIDENCE_REPLY
     assert data["handoff"] is True
     assert "一周" not in data["reply"]
 
@@ -243,16 +245,50 @@ def test_model_no_evidence_becomes_fixed_fallback_and_handoff(client, db_session
     assert len(tasks) == 1
 
 
+def test_no_evidence_reply_passes_output_guard() -> None:
+    """固定拒答句不能被 cross_referral 等输出规则二次改写（整句与流式前缀都放行）。"""
+    assert ai_guard.check_output(ai_guard.NO_EVIDENCE_REPLY, set()).ok
+    assert ai_guard.check_output_prefix(ai_guard.NO_EVIDENCE_REPLY[:12], set()).ok
+    assert ai_guard.check_channel_output(ai_guard.NO_EVIDENCE_REPLY, "wecom_kf").ok
+
+
+class _FailingEmbedder:
+    """模拟 embedding 超时/鉴权失败：检索必须降级，不能 500。"""
+
+    name = "failing-embedding"
+    dim = 1024
+
+    def embed(self, texts: list[str]) -> list[list[float]]:
+        raise EmbeddingError("embedding timeout")
+
+
+def test_embedding_failure_degrades_to_fallback_and_handoff(client, db_session, live_llm) -> None:
+    embeddings.set_embedding_client(_FailingEmbedder())
+    resp = _post(client, "怎么交单")
+    assert resp.status_code == 200, resp.text
+
+    data = resp.json()["data"]
+    assert data["reply"] == ai_guard.FALLBACK_REPLY
+    assert data["handoff"] is True
+    trace = _traces(db_session)[-1]
+    assert trace.guard_stage == "embedding_unavailable"
+    assert trace.blocked_reason.startswith("embedding:")
+    tasks = list(db_session.execute(select(HumanTask)).scalars())
+    assert len(tasks) == 1
+
+
 def test_user_prompt_has_grounding_rules_and_dedupes_entries() -> None:
-    """紧邻问题的这一轮必须带"条目不足就明说"的出口，重复正文只拼一次。"""
-    from app.services.llm_client import build_user_prompt
+    """紧邻问题的这一轮必须带【参考资料】标签与"资料不足"出口，重复正文只拼一次。"""
+    from app.services.llm_client import CONTEXT_CLOSE, CONTEXT_HEADER, build_user_prompt
 
     prompt = build_user_prompt(
         "怎么交单",
         [("kb-a", "标题 A", "同一段正文"), ("kb-b", "标题 B", "同一段正文")],
     )
-    assert "只使用与问题直接相关条目的原文作答" in prompt
-    assert "不足以回答" in prompt
+    assert CONTEXT_HEADER in prompt and CONTEXT_CLOSE in prompt
+    assert "都必须严格且仅根据" in prompt or "必须严格且仅根据" in prompt
+    assert "绝对禁止利用自身预训练知识" in prompt
+    assert ai_guard.NO_EVIDENCE_REPLY in prompt
     assert prompt.count("同一段正文") == 1
 
 
@@ -298,7 +334,7 @@ def test_no_recall_clarifies_first_then_hands_off_on_second_round(
     assert stages == ["clarify", "no_recall"]
 
 
-def test_datetime_answers_use_kb_numbers(client, db_session, live_llm) -> None:
+def test_datetime_answers_use_kb_numbers(client, db_session, live_llm, force_model_path) -> None:
     answer = "审核通常在 1–3 个工作日内完成，具体以订单页面显示为准。"
     stub = StubModel(answer=answer)
     override_chat_model(stub)
@@ -561,18 +597,17 @@ def test_system_prompt_has_history_instruction() -> None:
 
 
 def test_all_prompts_forbid_answering_without_evidence() -> None:
-    """三套人设都要有同一个出口：条目不足 → 固定拒答句，而不是拿相邻条目的内容顶上。"""
+    """三套人设都要有同一组硬约束：只依据参考资料、资料不足回固定句、禁止编造。"""
     from app.services.llm_client import (
-        NO_EVIDENCE_SENTENCE,
         SYSTEM_PROMPT,
         SYSTEM_PROMPT_ONBOARDING,
         SYSTEM_PROMPT_SERVICE,
     )
 
     for prompt in (SYSTEM_PROMPT, SYSTEM_PROMPT_ONBOARDING, SYSTEM_PROMPT_SERVICE):
-        assert "唯一事实来源" in prompt
-        assert NO_EVIDENCE_SENTENCE in prompt
-        assert "不得套用" in prompt
+        assert "你必须严格且仅根据提供的【参考资料】回答问题。" in prompt
+        assert ai_guard.NO_EVIDENCE_REPLY in prompt
+        assert "绝对禁止利用自身预训练知识进行推测、编造或自由发挥。" in prompt
         assert "历史" in prompt
 
 
@@ -868,7 +903,9 @@ def test_wecom_channel_never_streams(live_llm, kf_role_map) -> None:
 
 
 # ---------------------------------------------------------------- max_tokens / 清单截断
-def test_checklist_answer_is_not_truncated_by_char_limit(client, db_session, live_llm) -> None:
+def test_checklist_answer_is_not_truncated_by_char_limit(
+    client, db_session, live_llm, force_model_path
+) -> None:
     """D0–D7 这类清单：token 额度与字符上限都要放宽，不能被 400 字上限整段替换。"""
     answer = (
         "入驻按 D0–D7 推进：D0 留资并领取入驻资料；D1 电话或视频沟通；"
@@ -889,7 +926,9 @@ def test_checklist_answer_is_not_truncated_by_char_limit(client, db_session, liv
     assert _traces(db_session)[-1].guard_stage == "ok"
 
 
-def test_finish_reason_length_retries_with_larger_budget(client, db_session, live_llm) -> None:
+def test_finish_reason_length_retries_with_larger_budget(
+    client, db_session, live_llm, force_model_path
+) -> None:
     full = "审核通常在 1–3 个工作日内完成，具体以订单页面显示为准。"
     model = DetailedStubModel([("审核通常在 1–3 个工作日内", "length"), (full, "stop")])
     override_chat_model(model)
@@ -903,7 +942,9 @@ def test_finish_reason_length_retries_with_larger_budget(client, db_session, liv
     assert _traces(db_session)[-1].blocked_reason == "length_retry"
 
 
-def test_finish_reason_length_falls_back_to_kb_body(client, db_session, live_llm) -> None:
+def test_finish_reason_length_falls_back_to_kb_body(
+    client, db_session, live_llm, force_model_path
+) -> None:
     model = DetailedStubModel([("被截断的半句", "length"), ("还是被截断", "length")])
     override_chat_model(model)
     try:
@@ -922,18 +963,18 @@ def test_finish_reason_length_falls_back_to_kb_body(client, db_session, live_llm
 
 # ---------------------------------------------------------------- 高置信单条直出
 def test_high_confidence_single_hit_direct_out_skips_model(client, db_session, live_llm) -> None:
-    entry = kb_store.load_published(db_session).get("kb-submit-01")
+    entry = kb_store.load_published(db_session).get("kb-audit-01")
     assert entry is not None
     stub = StubModel(answer="不该被调用")
     override_chat_model(stub)
     try:
-        data = _post(client, "交单中心怎么用").json()["data"]
+        data = _post(client, "审核要多久").json()["data"]
     finally:
         clear_chat_model()
 
     # 逐字一致：返回的是已发布知识库正文，不是模型改写或硬编码话术
     assert data["reply"] == entry.body
-    assert data["kbIds"] == ["kb-submit-01"]
+    assert data["kbIds"] == ["kb-audit-01"]
     assert data["handoff"] is False
     assert stub.calls == []
     trace = _traces(db_session)[-1]
@@ -958,12 +999,14 @@ def test_low_confidence_or_multi_hit_still_uses_model(client, db_session, live_l
 
 def test_direct_out_requires_whitelist_score_and_single_intent() -> None:
     data = kb.load_seed_kb()
-    hits = kb.select_hits(kb.rank("交单中心怎么用", data))
-    assert kb.direct_answer_entry(hits, "交单中心怎么用", 6.0) is not None
+    hits = kb.select_hits(kb.rank("审核要多久", data))
+    assert hits
+    score = hits[0].score
+    assert kb.direct_answer_entry(hits, "审核要多久", score) is not None
     # 多义/多意图：即使命中同一条也不直出
-    assert kb.direct_answer_entry(hits, "交单中心和驳回怎么办", 6.0) is None
+    assert kb.direct_answer_entry(hits, "审核要多久和怎么注册", score) is None
     # 分数不够：仍走模型
-    assert kb.direct_answer_entry(hits, "交单中心怎么用", 7.5) is None
+    assert kb.direct_answer_entry(hits, "审核要多久", score + 0.01) is None
     # 领域白名单：人工/费用/账号类条目不直出（渠道差异或多义风险高）
     handoff_hits = kb.select_hits(kb.rank("怎么转人工", data))
-    assert kb.direct_answer_entry(handoff_hits, "怎么转人工", 6.0) is None
+    assert kb.direct_answer_entry(handoff_hits, "怎么转人工", score) is None

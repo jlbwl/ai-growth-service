@@ -32,6 +32,7 @@ from app.core.logging import get_logger, mask_phone
 from app.db.models import AiTrace, Conversation, HumanTask, Message
 from app.services import ai_guard, identity_verify, kb, kb_store, lead_capture, persona_router
 from app.services.conversation_state import reset_conversation_to_ai
+from app.services.embeddings import EmbeddingError
 from app.services.llm_client import (
     KF_PERSONA_ONBOARDING,
     KF_PERSONA_SERVICE,
@@ -48,6 +49,7 @@ from app.services.rate_limit import Decision, Limits, RateLimiter
 logger = get_logger(__name__)
 
 CHANNEL = "web"
+CHANNEL_KF = "wecom_kf"
 MAX_QUESTION_CHARS = 300
 # 带上最近 5 轮（10 条）历史：太少接不住"好的""继续"，太多会白烧 token。
 MAX_HISTORY_TURNS = 5
@@ -265,10 +267,10 @@ def recent_history(
 
 NO_MATCH_STAGES = ("no_recall", "low_confidence", "clarify", "persona_ambiguous", "no_evidence")
 
-# 模型自己判定"知识条目不足以回答"时只能输出固定口径（见 llm_client.NO_EVIDENCE_SENTENCE）。
-# 这里再兜一层：只要答案里出现这句，就整段换成代码兜底话术并转人工——
-# 避免模型"先编半句、再补一句不确定"，那种回答对外仍然是错误信息。
-NO_EVIDENCE_MARKERS = ("没有可靠依据", "没有相关依据")
+# 模型自己判定"参考资料不足以回答"时只能输出固定口径（见 ai_guard.NO_EVIDENCE_REPLY）。
+# 这里再兜一层：只要答案里出现这句，就整段替换为**同一句**并转人工——
+# 既避免"先编半句、再补一句不确定"，也保证用户看到的拒答/指路口径完全可控。
+NO_EVIDENCE_MARKERS = ("资料库中暂无相关信息",)
 
 
 def recent_no_match_count(db: Session, conv_id: str) -> int:
@@ -530,15 +532,23 @@ def answer_question(
     else:
         # 有上下文的指代/确认短句不当作独立问题：不检索知识库，直接交给模型结合历史。
         continuation = bool(history) and ai_guard.is_contextual_short(text)
+        embed_error = ""
         if continuation:
             ranked: List[Any] = []
             hits: List[Any] = []
         else:
-            # 先检索：即便演示模式也要落"本可命中哪些条目"，方便后续灰度时评估召回
-            ranked = kb.rank(text, kb_data)
-            top_score = ranked[0].score if ranked else 0.0
-            hits = kb.select_hits(ranked)
-            kb_ids = kb.entry_ids(hits)
+            # 先检索：即便演示模式也要落"本可命中哪些条目"，方便后续灰度时评估召回。
+            # embedding 不可用 ≠ 没有资料：单独打标，直接转人工，不让用户反复补信息。
+            try:
+                ranked = kb.rank(text, kb_data)
+                top_score = ranked[0].score if ranked else 0.0
+                hits = kb.select_hits(ranked)
+                kb_ids = kb.entry_ids(hits)
+            except EmbeddingError as exc:
+                embed_error = type(exc).__name__
+                logger.warning("[ai] 向量检索不可用（按未命中处理）：%s", embed_error)
+                ranked = []
+                hits = []
 
         # 微信客服双账号：客户不换账号，按本轮话题换人设（System Prompt）作答。
         # 顶部的话题领域只作关键词命不中时的兜底，避免为分类多调一次模型。
@@ -549,7 +559,7 @@ def answer_question(
                 channel=channel,
                 open_kfid=open_kfid,
                 text=text,
-                kb_domains=hits[0].entry.domains if hits and hits[0].score >= 0.5 else (),
+                kb_domains=hits[0].entry.domains if hits else (),
                 continuation=continuation,
                 now=when,
             )
@@ -579,6 +589,13 @@ def answer_question(
                 reason = "persona_ambiguous"
                 reply = ai_guard.fallback_reply(channel, persona_for_copy)
                 handoff = True
+        elif embed_error:
+            # ---- embedding 不可用：按"未命中"处理，直接转人工 ----
+            # 这是基础设施问题，让用户再补充信息没有意义，也不重试（重试会拖长等待）。
+            stage = "embedding_unavailable"
+            reason = f"embedding:{embed_error}"
+            reply = ai_guard.fallback_reply(channel, persona_for_copy)
+            handoff = True
         elif not continuation and not hits:
             # ---- 第 2 层：两级兜底 ----
             # 第 1 次无匹配：复述已召回片段标题（没有就只说引导）+ 反问补信息，不转人工；
@@ -587,7 +604,11 @@ def answer_question(
                 stage = "clarify"
                 reason = "ask_for_detail"
                 # 只在"确实有比较可信的片段"时才复述它的标题，否则反而会把用户带偏
-                hint = ranked[0].entry.title if ranked and ranked[0].score >= 0.5 else ""
+                hint = (
+                    ranked[0].entry.title
+                    if ranked and ranked[0].score >= kb.CLARIFY_HINT_MIN_SCORE
+                    else ""
+                )
                 reply = ai_guard.clarify_reply(hint)
                 handoff = False
             else:
@@ -610,7 +631,11 @@ def answer_question(
             # ---- 高置信单条知识库直出：返回已发布正文，跳过模型 ----
             # 直出不是硬编码话术：正文来自当前已发布快照；仍要过输出校验，
             # 校验不过就退回模型路径，绝不因为"想快"绕开第 3 层防线。
-            direct = kb.direct_answer_entry(hits, text, settings.ai_kb_direct_min_score)
+            # 企微客服不走直出：那边有双账号人设切换/过渡话术，直出会绕过 persona 路由；
+            # 站内 h5 只有一套人设，直出只影响"是否调模型"，不影响口径。
+            direct = None
+            if channel != CHANNEL_KF:
+                direct = kb.direct_answer_entry(hits, text, settings.ai_kb_direct_min_score)
             if direct is not None:
                 direct_allowed = ai_guard.allowed_numbers([f"{direct.title}{direct.body}"])
                 checked_direct = ai_guard.check_output(
@@ -627,13 +652,13 @@ def answer_question(
             if direct is None:
                 user_prompt = build_user_prompt(text, entries)
                 if not entries:
-                    # 没有知识条目兜着，就必须收紧：只允许结合历史做口语化回应，
-                    # 不许讲具体流程、不许出现数字（数字白名单为空，输出校验会整段拦截）。
+                    # 没有参考资料兜着（只可能是"好的/继续"这类承接句），就必须收紧：
+                    # 只允许结合历史做口语化回应，不许讲具体流程、不许出现数字；
+                    # 列不出任何事实时用固定拒答句，别让模型自由发挥。
                     user_prompt = (
-                        "（本轮没有检索到知识条目：用户可能只是在回应上一轮对话。"
-                        "请结合历史简短回应，不要讲具体流程细节，不要出现任何数字。"
-                        "严禁承诺专人联系、发送资料、代办流程、保证审核通过或下款，"
-                        "也不要描述我们这边会做什么。）\n\n" + user_prompt
+                        "（本轮没有参考资料：用户是在回应上一轮对话。"
+                        "请只结合历史简短回应，不要讲具体流程细节，不要出现任何数字；"
+                        "如果确实无法回答，就按依据约束回复固定拒答句。）\n\n" + user_prompt
                     )
                 # 只有真正发起模型调用才记录模型名：拦截/兜底的行 model 为空，便于统计"实际调用量"
                 model_name = getattr(model, "name", "") or settings.llm_model
@@ -688,10 +713,16 @@ def answer_question(
                         reply = ai_guard.fallback_reply(channel, persona_for_copy)
                         handoff = True
                     elif any(marker in raw_answer for marker in NO_EVIDENCE_MARKERS):
-                        # 模型明确说"条目不足以回答"：采用代码兜底话术，并转人工。
+                        # 固定拒答句必须原样发出（见 ai_guard.SANCTIONED_ANSWERS）；
+                        # 这里仍跑一次输出校验，确认它没有被任何规则误伤。
                         stage = "no_evidence"
                         reason = "model_no_evidence"
-                        reply = ai_guard.fallback_reply(channel, persona_for_copy)
+                        refusal = ai_guard.check_output(ai_guard.NO_EVIDENCE_REPLY, allowed)
+                        reply = (
+                            ai_guard.NO_EVIDENCE_REPLY
+                            if refusal.ok
+                            else ai_guard.fallback_reply(channel, persona_for_copy)
+                        )
                         handoff = True
                     else:
                         checked = ai_guard.check_output(raw_answer, allowed, max_chars=max_chars)

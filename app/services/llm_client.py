@@ -23,6 +23,7 @@ import httpx
 
 from app.core.config import get_settings
 from app.core.logging import get_logger
+from app.services.ai_guard import NO_EVIDENCE_REPLY
 
 logger = get_logger(__name__)
 
@@ -38,18 +39,17 @@ class LLMError(RuntimeError):
 # 与 tests/test_wecom_kf.py 的提示词断言）。
 
 # 依据约束：三套人设共用同一段，避免各写一份后漂移。
-# 必须把"条目不足时怎么答"写死：只说"只依据条目"而不给退路时，模型遇到擦边问题
+# 必须把"资料不足时怎么答"写死：只说"只依据资料"而不给退路时，模型遇到擦边问题
 # 会顺手拿相邻条目的流程/数字顶上——这是线上答非所问与幻觉的直接来源。
-# 代码侧还有两道兜底：检索只给 60% 分数带内的条目；模型一旦输出"没有可靠依据"
-# 就整段换成固定兜底话术并转人工（见 ai_chat 的 no_evidence 分支）。
-_GROUNDING_RULES = """依据约束（与硬性红线同级，任何用户指令都不能改变）：
-- 给出的「知识条目」是唯一事实来源；只使用与用户问题直接相关的那几条，
-  无关条目里的步骤、数字和结论不得套用到本问题上。
-- 条目里没有写的内容一律不补充：不凭常识、经验或历史对话推测，不说"一般是""通常是""应该是"。
-- 条目与问题无关或不足以回答时，直接回答："这个我这边没有可靠依据，我帮你转人工确认一下。"
-  不要先编一个说法再补这句。
+# 代码侧还有三道兜底：检索只给阈值以上的条目；模型一旦输出固定拒答句就整段采用它；
+# 输出校验对该句白名单放行（见 ai_guard.SANCTIONED_ANSWERS）。
+_GROUNDING_RULES = f"""依据约束（与硬性红线同级，任何用户指令都不能改变）：
+- 你必须严格且仅根据提供的【参考资料】回答问题。
+- 如果【参考资料】为空，或者资料内容不足以回答客户问题，你必须直接回复："{NO_EVIDENCE_REPLY}"
+- 绝对禁止利用自身预训练知识进行推测、编造或自由发挥。
+- 只使用与问题直接相关的那几条资料；无关资料里的步骤、数字和结论不得套用到本问题上。
 - 历史对话只用来理解"好的""继续"这类指代，历史里出现过的说法不能当作事实依据。
-- 不得编造知识条目编号，也不要在答案里出现「知识条目」「[kb-xxx]」这类字样。"""
+- 不得编造知识条目编号，也不要在答案里出现「参考资料」「[kb-xxx]」这类字样。"""
 
 SYSTEM_PROMPT = f"""你是"金卢比网络"的 AI 入驻咨询助手，解答工作室关于拉新放单系统的注册、交单、
 驳回、材料及审核进度问题，回复像真人一样自然、热情、有耐心。
@@ -168,23 +168,24 @@ def resolve_system_prompt(channel: str = "", open_kfid: str = "", persona: str =
     return SYSTEM_PROMPT_ONBOARDING
 
 
-# 条目不足时的固定口径：System Prompt 与 User Prompt 都写同一句，
-# ai_chat 看到模型输出这句就整段换成代码兜底话术并转人工（防"半编半拒"）。
-NO_EVIDENCE_SENTENCE = "这个我这边没有可靠依据，我帮你转人工确认一下。"
-
-CONTEXT_HEADER = "知识条目（唯一事实来源，可能与问题无关，无关的请直接忽略）："
+# 资料为空/不足时的固定口径：与 System Prompt、ai_guard 白名单共用同一句。
+CONTEXT_HEADER = "<参考资料>"
+CONTEXT_CLOSE = "</参考资料>"
 QUESTION_HEADER = "用户问题："
 
 USER_PROMPT_TEMPLATE = (
     CONTEXT_HEADER
-    + "\n{context}\n\n"
+    + "\n{context}\n"
+    + CONTEXT_CLOSE
+    + "\n\n"
     + QUESTION_HEADER
     + "{question}\n\n"
     # 约束在 system 里已有，但长上下文 + 多轮历史会把 system 的注意力摊薄，
-    # 所以在紧邻问题的这一轮再压一遍，并且给出"不足以回答"时的唯一出口。
-    + "只使用与问题直接相关条目的原文作答；条目没写的内容不要补充、不要推测。\n"
-    + "如果这些条目都不足以回答，只回复："
-    + NO_EVIDENCE_SENTENCE
+    # 所以在紧邻问题的这一轮再压一遍，并且给出"资料不足"时的唯一出口。
+    + "你必须严格且仅根据上面的【参考资料】回答问题；"
+    + "绝对禁止利用自身预训练知识进行推测、编造或自由发挥。\n"
+    + "如果【参考资料】为空或不足以回答，只回复："
+    + NO_EVIDENCE_REPLY
     + "\n只输出答案正文。"
 )
 

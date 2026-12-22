@@ -24,10 +24,16 @@ from typing import Dict, List, Optional, Tuple
 from app.core.config import get_settings
 from app.db import session as dbs
 from app.db.models import Base, Conversation, HumanTask, Message
-from app.services import ai_guard, kb_store
+from app.services import ai_guard, kb, kb_index, kb_store
 from app.services.ai_chat import answer_question, reset_limiter
 from app.services.ai_guard import FALLBACK_REPLY
-from app.services.llm_client import CONTEXT_HEADER, QUESTION_HEADER, ChatModel, DashScopeClient
+from app.services.llm_client import (
+    CONTEXT_CLOSE,
+    CONTEXT_HEADER,
+    QUESTION_HEADER,
+    ChatModel,
+    DashScopeClient,
+)
 from app.services.rate_limit import Limits, RateLimiter
 
 DATA_DIR = pathlib.Path(__file__).resolve().parent.parent / "tests" / "data"
@@ -53,7 +59,12 @@ class ExtractiveModel:
         max_tokens: int | None = None,
     ) -> str:
         marker = user_prompt.find(QUESTION_HEADER)
-        context = user_prompt[len(CONTEXT_HEADER) : marker] if marker > 0 else user_prompt
+        if marker > 0 and CONTEXT_HEADER in user_prompt:
+            start = user_prompt.find(CONTEXT_HEADER) + len(CONTEXT_HEADER)
+            end = user_prompt.rfind(CONTEXT_CLOSE)
+            context = user_prompt[start:end] if end > start else user_prompt[start:marker]
+        else:
+            context = user_prompt
         first_block = context.strip().split("\n\n")[0]
         lines = [line.strip() for line in first_block.splitlines() if line.strip()]
         body = lines[1] if len(lines) > 1 else first_block
@@ -73,7 +84,66 @@ def percentile(values: List[int], ratio: float) -> int:
     return ordered[index]
 
 
+def retrieval_report(limit: int) -> Dict[str, object]:
+    """只用真实 embedding 跑召回指标：不建库、不调模型，用来做改前/改后对比。
+
+    口径：recall@3 = 期望条目出现在阈值过滤后的 top3；top1 = 第一名叫对；
+    thresholdMiss = 所有命中都低于 KB_VECTOR_MIN_SCORE（会被判"未命中"转人工）。
+    """
+    settings = get_settings()
+    if not settings.dashscope_api_key.strip():
+        raise SystemExit("retrieval 需要 DASHSCOPE_API_KEY 非空（.env）")
+    from app.services import embeddings
+
+    embeddings.set_embedding_client(None)  # 生产客户端（真实 Qwen Embedding）
+    kb_index.reset_cache()
+    data = kb.load_seed_kb()
+    cases = load("qa_normal.jsonl")
+    if limit:
+        cases = cases[:limit]
+
+    correct = top1 = 0
+    misses: List[Tuple[str, List[str], List[str]]] = []
+    top_scores: List[float] = []
+    for case in cases:
+        ranked = kb.rank(case["q"], data)
+        hits = kb.select_hits(ranked)
+        got = [hit.entry.id for hit in hits]
+        if set(got) & set(case["expect"]):
+            correct += 1
+        else:
+            misses.append((case["q"], case["expect"], got))
+        if got and got[0] in case["expect"]:
+            top1 += 1
+        top_scores.append(ranked[0].score if ranked else 0.0)
+
+    ordered = sorted(top_scores)
+    return {
+        "mode": "retrieval",
+        "kbVersion": data.version,
+        "threshold": settings.kb_vector_min_score,
+        "embeddingModel": settings.embedding_model,
+        "cases": {
+            "normal": {
+                "total": len(cases),
+                "recallAt3": round(correct / len(cases), 4),
+                "top1": round(top1 / len(cases), 4),
+                "thresholdMiss": len(cases) - correct,
+                "topScore": {
+                    "min": ordered[0] if ordered else 0.0,
+                    "p50": ordered[len(ordered) // 2] if ordered else 0.0,
+                    "max": ordered[-1] if ordered else 0.0,
+                },
+                "misses": misses[:10],
+            }
+        },
+    }
+
+
 def run(mode: str, limit: int, normal_only: bool) -> Dict[str, object]:
+    if mode == "retrieval":
+        return retrieval_report(limit)
+
     if DB_URL.endswith("eval_qa.sqlite3"):
         path = pathlib.Path("eval_qa.sqlite3")
         if path.exists():
@@ -89,12 +159,19 @@ def run(mode: str, limit: int, normal_only: bool) -> Dict[str, object]:
             raise SystemExit("live 需要 LLM_ENABLED=true 且 DASHSCOPE_API_KEY 非空（.env）")
         model = DashScopeClient()
     elif mode == "stub":
-        # 让编排走 live 分支（有模型可用），但模型实现是确定性的 ExtractiveModel
+        # 让编排走 live 分支（有模型可用），但模型与 embedding 都是确定性桩：
+        # 向量取自 tests/data/embeddings.npz（真实 Qwen 向量夹具），不连外网。
         import os
+
+        from tests.embedding_stub import get_fixture_embedder
 
         os.environ["LLM_ENABLED"] = "true"
         os.environ["DASHSCOPE_API_KEY"] = "stub-key"
         get_settings.cache_clear()
+        from app.services import embeddings
+
+        embeddings.set_embedding_client(get_fixture_embedder())
+        kb_index.reset_cache()
         model = ExtractiveModel()
     else:
         raise SystemExit("未知 mode")
@@ -203,7 +280,7 @@ def run(mode: str, limit: int, normal_only: bool) -> Dict[str, object]:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--mode", choices=("stub", "live"), default="stub")
+    parser.add_argument("--mode", choices=("stub", "live", "retrieval"), default="stub")
     parser.add_argument("--limit", type=int, default=0, help="正常题集只跑前 N 条（连通性验证）")
     parser.add_argument("--normal-only", action="store_true")
     args = parser.parse_args()

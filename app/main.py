@@ -50,6 +50,16 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     except Exception as exc:  # noqa: BLE001 - 启动期不因种子失败阻断主链路
         logger.warning("[kb] 启动种子检查失败：%s", type(exc).__name__)
 
+    # 向量索引：磁盘有当前版本的索引就直接加载（不调外网），缺失/损坏才重建。
+    # 重建失败只告警：答疑会按"未命中"转人工，但不影响留资、身份验证、企微等其它能力。
+    from app.services import kb_index, kb_store
+
+    try:
+        with get_session_factory()() as db:
+            kb_index.ensure(kb_store.load_published(db))
+    except Exception as exc:  # noqa: BLE001 - 索引不可用不等于服务不可用
+        logger.warning("[kb] 启动向量索引不可用（检索将按未命中处理）：%s", type(exc).__name__)
+
     # 人工接管超时 → 交还 AI（企微只允许 3→4 结束会话，见 reclaim_idle_handoffs）
     from app.services import wecom_kf_flow
 

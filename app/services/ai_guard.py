@@ -94,6 +94,13 @@ _BLOCK_WITHOUT_NOTICE = {"injection", "sensitive_pii"}
 FALLBACK_BASE = "这个问题我暂时没有可靠依据回答，为避免误导就不猜了。"
 DEMO_BASE = "当前 AI 答疑暂未开启（演示模式），我不能凭猜测回答这个问题。"
 
+# 向量检索"未命中/资料不足"时的唯一固定口径（与三套 System Prompt 完全一致）。
+# 这句会被模型原样输出，因此必须在输出校验里**白名单放行**：
+# 它包含"建议转接…客服"这类字面，容易被 cross_referral 规则误判，一旦被二次改写
+# 用户就看不到"为什么答不了、下一步找谁"，也违背"资料不足只回这一句"的硬约束。
+NO_EVIDENCE_REPLY = "抱歉，当前资料库中暂无相关信息，建议转接人工客服。"
+SANCTIONED_ANSWERS: tuple[str, ...] = (NO_EVIDENCE_REPLY,)
+
 FALLBACK_REPLY = FALLBACK_BASE + HANDOFF_NOTICE_WEB
 DEMO_REPLY = DEMO_BASE + HANDOFF_NOTICE_WEB
 
@@ -487,6 +494,9 @@ def check_output(answer: str, allowed: set[str], max_chars: int = MAX_ANSWER_CHA
     text = _strip_sanctioned_notice((answer or "").strip())
     if not text:
         return OutputVerdict(False, "empty")
+    # 固定拒答句是代码与 Prompt 共同约定的口径，必须能原样发出（见 SANCTIONED_ANSWERS）。
+    if text in SANCTIONED_ANSWERS:
+        return OutputVerdict(True)
     if max_chars > 0 and len(text) > max_chars:
         return OutputVerdict(False, "too_long")
 
@@ -515,6 +525,10 @@ def check_output_prefix(answer: str, allowed: set[str]) -> OutputVerdict:
     """
     text = _strip_sanctioned_notice((answer or "").strip())
     if not text:
+        return OutputVerdict(True)
+    # 流式：只要当前前缀仍可能是固定拒答句的一部分就先放行，
+    # 否则会在"建议转接…"处误杀，最终整段被替换。
+    if any(answer_text.startswith(text) for answer_text in SANCTIONED_ANSWERS):
         return OutputVerdict(True)
 
     for category, pattern in _OUTPUT_RULES:

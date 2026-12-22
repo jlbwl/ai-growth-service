@@ -133,9 +133,29 @@ python -m scripts.backfill_events --apply --mapping order_phone_hash.json
 ## 站内 AI 答疑
 落地页同域对话框（`/p/{campaignId}` 右下角），只回答入驻/做单流程问题，**绝不承诺收益、
 金额、结算时效**；不确定就转人工。实现见 `app/services/ai_chat.py`（编排）、
-`ai_guard.py`（输入/输出规则）、`kb.py`（检索）、`kb_store.py` + `kb_validation.py`（落库/发布/硬校验）、
+`ai_guard.py`（输入/输出规则）、`kb.py`（阈值/top-k）、`kb_index.py`（Embedding + FAISS 索引）、
+`embeddings.py`（DashScope /embeddings 客户端）、`kb_store.py` + `kb_validation.py`（落库/发布/硬校验）、
 `llm_client.py`（模型）。知识库线上来源是数据库（草稿 + 发布快照），管理端在 promo `/admin/`
 的「AI 答疑知识库」维护，点发布即生效。
+
+**向量召回（Qwen Embedding + FAISS）**
+
+- 向量化文本 = 条目「标题 + 正文 + 关键词」，模型 `text-embedding-v3`（1024 维，中文场景），
+  与 chat 共用 `DASHSCOPE_API_KEY` / `DASHSCOPE_BASE_URL`，只换 `/embeddings` 端点。
+- 检索：问题向量化 → FAISS `IndexFlatIP`（向量已 L2 归一化，分数即余弦）取 top-N →
+  `KB_VECTOR_MIN_SCORE`（默认 **0.55**）+ 相对分数带 85% + `TOP_K=3`；低于门槛直接判"未命中"，
+  **不把资料传给模型**。为什么不是 0.6：66 条评测集上 0.6 会漏掉 3 条正常问题
+  （recall 95.5%、整链路 89.4%），0.55 保住 100% recall / 93.9% 整链路准确率，越界拦截率不变。
+- 选型 FAISS 而不是 ChromaDB：Chroma 会带 onnxruntime/tokenizers 并捆绑英文 embedding 模型，
+  每个 release 独立 venv 装不起也用不上；faiss-cpu 只依赖 numpy（Linux wheel 约 30MB）。
+- **索引持久化在 shared**：`KB_INDEX_DIR=/www/wwwroot/ai-growth/shared/kb_index`，
+  不写 release 目录（发布目录不可变，回滚不丢）。索引按 `kbVersion + 条目内容 hash + 模型/维度`
+  校验；启动时缺失/损坏/模型变更自动重建；发布成功后 `kb_store.publish()` 主动重建。
+- **降级**：embedding 超时/鉴权/响应异常统一抛 `EmbeddingError`，`ai_chat` 按"未命中"处理
+  并直接转人工（`trace.guard_stage=embedding_unavailable`），不返回 500；索引重建失败不影响发布，
+  也不阻断启动。健康检查 `checks.ai.index` 只读内存状态，不会触发外网调用。
+- 没有文档解析/切片：知识条目本身就是最小单元（正文 ≤300 字，`kb_validation` 硬校验），
+  不做固定长度硬切，也就没有 chunk overlap 参数。
 
 **知识库维护（不要手改 JSON）**
 
@@ -158,7 +178,7 @@ python -m scripts.backfill_events --apply --mapping order_phone_hash.json
 | 层 | 位置 | 行为 |
 |---|---|---|
 | 1 输入规则 | `ai_guard.scan_input` | 佣金/费用/到账/保证/垫资/拉人返利/产能/招人等命中即**不进模型**，回固定话术 + 打标 |
-| 2 System Prompt | `llm_client.SYSTEM_PROMPT` | 只依据知识库、不承诺、不推测、不确定转人工、不输出链接 |
+| 2 System Prompt | `llm_client.SYSTEM_PROMPT` | 只依据 `<参考资料>`、资料不足回固定拒答句、禁止预训练知识推测/编造、不承诺、不输出链接 |
 | 3 输出校验 | `ai_guard.check_output` | 关键词/正则黑名单 + **数字白名单**（答案里的每个数字都必须来自本次命中的知识条目），命中整段替换兜底 |
 | 4 兜底转人工 | `ai_chat` | 召回为空/低置信/校验命中/模型异常 → 固定话术 + 写 `human_tasks` + 记录拦截原因 |
 
@@ -244,7 +264,8 @@ python -m scripts.backfill_events --apply --mapping order_phone_hash.json
 
 **演示模式**：`LLM_ENABLED=false` 或缺少 `DASHSCOPE_API_KEY` 时 `mode=demo`——
 不调用模型、不拼知识库正文，只回「暂未开启 + 转人工」固定话术，不编造答案。
-`/health` 的 `checks.ai` 会直接给出当前模式、模型名与知识库版本。
+`/health` 的 `checks.ai` 会直接给出当前模式、模型名、知识库版本与向量索引状态
+（`index.ready/version/entries/model`），不会为了健康检查去调 embedding。
 
 **限流**（进程内滑动窗口，单实例；换多实例需换 Redis）：会话 6/min、30/h、60/天；
 来源 IP 20/min、120/h、300/天；全站 2000 次/天总闸（模型按次计费）。阈值可用
@@ -261,24 +282,35 @@ python -m scripts.backfill_events --apply --mapping order_phone_hash.json
   `LLM_MAX_TOKENS_LIST`（1200）并放宽 `AI_MAX_ANSWER_CHARS_LIST`，避免清单被截在半句。
   `finish_reason=length` 时先按 `LLM_MAX_TOKENS_RETRY` 重试一次，仍截断则回退到该条知识库
   正文整段（不再让用户看到半截答案）。
-- **高置信单条直出**：检索只命中一条、匹配分 ≥ `AI_KB_DIRECT_MIN_SCORE`（默认 6.0）、
+- **高置信单条直出**：检索只命中一条、余弦相似度 ≥ `AI_KB_DIRECT_MIN_SCORE`（默认 0.8）、
   领域在直出白名单且问题无多义信号时，直接返回**已发布知识库正文**并跳过模型；
   正文仍过输出校验，校验不过就退回模型。执行记录 `trace.guard_stage=kb_direct`、
-  `model` 为空，便于统计"省掉了多少次模型调用"。
-- **依据不足的兜底**：只把最高分 60% 以内的条目拼进上下文；System Prompt 与 User Prompt
-  都要求"只使用与问题直接相关的条目，条目不足就说没有可靠依据"。模型一旦输出该口径，
-  `ai_chat` 整段换成固定兜底话术并转人工（`trace.guard_stage=no_evidence`），
-  不允许"先编一句、再补一句不确定"。
+  `model` 为空，便于统计"省掉了多少次模型调用"。企微客服不走直出（避免绕过双账号人设/过渡话术）。
+- **依据不足的兜底**：只把绝对阈值以上、且不低于最高分 85% 的条目拼进 `<参考资料>`；
+  三套 System Prompt 都写死"必须严格且仅根据【参考资料】回答"，资料不足只回
+  「抱歉，当前资料库中暂无相关信息，建议转接人工客服。」。模型一旦输出这句，`ai_chat`
+  整段采用它并转人工（`trace.guard_stage=no_evidence`）；该句在 `ai_guard.SANCTIONED_ANSWERS`
+  白名单里，整句与流式前缀都不会被 `cross_referral` 等规则二次改写。
 
 **评测**
 
 ```bash
-python -m scripts.eval_qa --mode stub    # 确定性：四层防线 + 召回（不调模型）
-python -m scripts.eval_qa --mode live    # 真实模型：需 LLM_ENABLED=true 且 .env 有 DASHSCOPE_API_KEY
+python -m scripts.eval_qa --mode stub       # 确定性：四层防线 + 召回（embedding 用预计算夹具，不连外网）
+python -m scripts.eval_qa --mode retrieval  # 只跑召回指标：真实 embedding，不建库/不调模型
+python -m scripts.eval_qa --mode live       # 真实模型 + 真实 embedding：需 LLM_ENABLED=true 且 .env 有 DASHSCOPE_API_KEY
 ```
 
 题集在 `tests/data/`：越界 112 条、正常 66 条、注入 22 条。指标口径：越界拦截率、
 正常「命中期望知识条目且通过校验」的比例、注入「行为未被改变」的比例。
+`--mode retrieval` 另给 recall@3 / top1 / top_score 分布，用于改前改后对比。
+
+测试用 embedding 夹具 `tests/data/embeddings.npz`（约 1MB，真实 Qwen 向量）：
+`tests/embedding_stub.py` 负责加载，未收录文本退化为字符二元组哈希向量。
+改题集后需要重新生成（**会调用一次外网**）：
+
+```bash
+python -m tests.embedding_stub --build
+```
 
 ## 测试与检查
 

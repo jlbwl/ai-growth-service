@@ -21,6 +21,10 @@ dependencies = [
   # 微信客服回调是 AES-256-CBC + PKCS#7；这条路径决定"谁能往系统里灌消息"，
   # 不手写分组密码。纯 wheel，无编译步骤。
   "cryptography==48.0.0",
+  # 知识库向量检索：FAISS（cpu 版，只依赖 numpy）比 ChromaDB 轻得多，
+  # 每个 release 独立 venv 才装得起、切版本不用拉 onnxruntime。
+  "faiss-cpu==1.11.0.post1",
+  "numpy==2.4.6",
 ]
 
 [project.optional-dependencies]

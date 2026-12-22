@@ -169,8 +169,24 @@ class Settings(BaseSettings):
     # 输出校验的字符上限：普通回复 400 字；清单类放宽，避免 D0–D7 被整段替换。
     ai_max_answer_chars: int = Field(400, alias="AI_MAX_ANSWER_CHARS")
     ai_max_answer_chars_list: int = Field(2000, alias="AI_MAX_ANSWER_CHARS_LIST")
-    # 高置信单条知识库直出的最低匹配分（低于它仍走模型）
-    ai_kb_direct_min_score: float = Field(6.0, alias="AI_KB_DIRECT_MIN_SCORE")
+    # 高置信单条知识库直出的最低余弦相似度（低于它仍走模型）。
+    # 0.8 = 实测里"几乎同义提问"的位置；0.7 会让近半数问题绕过模型，
+    # 人设/过渡话术/多轮上下文都会失效，所以直出必须保持"罕见"。
+    ai_kb_direct_min_score: float = Field(0.8, alias="AI_KB_DIRECT_MIN_SCORE")
+
+    # ---- 向量检索：Qwen Embedding + FAISS ----
+    # 与 chat 共用 DASHSCOPE_API_KEY / DASHSCOPE_BASE_URL，只换端点（/embeddings）。
+    embedding_model: str = Field("text-embedding-v3", alias="EMBEDDING_MODEL")
+    embedding_dim: int = Field(1024, alias="EMBEDDING_DIM")
+    embedding_timeout_ms: int = Field(8000, alias="EMBEDDING_TIMEOUT_MS")
+    embedding_max_retries: int = Field(1, alias="EMBEDDING_MAX_RETRIES")
+    # 余弦相似度门槛：低于它就判"未命中"，不把资料传给模型。
+    # 0.55 是 66 条评测集上的拐点：0.6 会漏掉 3 条正常问题（recall 95.5%、整链路 89.4%），
+    # 0.55 保住 100% recall / 93.9% 整链路准确率，越界拦截率不变（见 README 评测表）。
+    kb_vector_min_score: float = Field(0.55, alias="KB_VECTOR_MIN_SCORE")
+    # 索引落点固定在 shared（不写 release 目录：发布目录不可变、回滚即丢）。
+    # 缺失/损坏/模型变更时由 kb_index 自动重建；重建失败只降级为"未命中 + 转人工"。
+    kb_index_dir: str = Field("/www/wwwroot/ai-growth/shared/kb_index", alias="KB_INDEX_DIR")
 
     # 限流阈值：会话维度收紧（单人问答节奏），IP 维度放宽（办公室/4G 出口常被多人共享）
     ai_rl_conv_per_min: int = Field(6, alias="AI_RL_CONV_PER_MIN")

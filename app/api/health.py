@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 from app.core.config import get_settings
 from app.core.errors import envelope
 from app.db.session import get_db, ping_db
-from app.services import kb, kb_store
+from app.services import kb, kb_index, kb_store
 
 router = APIRouter(tags=["health"])
 
@@ -29,6 +29,8 @@ def health(db: Session = Depends(get_db)) -> dict:
             kb_data = kb.load_seed_kb()
     else:
         kb_data = kb.load_seed_kb()
+    # 索引状态只读内存，不在健康检查里触发 embedding/建索引（那是启动与发布的事）
+    index_info = kb_index.status()
     data = {
         "ready": db_ok,
         "degraded": not db_ok,
@@ -44,6 +46,12 @@ def health(db: Session = Depends(get_db)) -> dict:
                 "model": settings.llm_model if settings.llm_ready else "",
                 "kbVersion": kb_data.version,
                 "kbEntries": len(kb_data.entries),
+                "index": {
+                    "ready": index_info is not None,
+                    "version": index_info.version if index_info else "",
+                    "entries": index_info.entries if index_info else 0,
+                    "model": index_info.model if index_info else "",
+                },
             },
         },
     }

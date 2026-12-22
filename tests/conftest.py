@@ -49,6 +49,10 @@ os.environ["AI_DAILY_QUERY_CAP"] = "2000"
 _KB_EXPORT_DIR = pathlib.Path(tempfile.mkdtemp(prefix="kb-export-"))
 os.environ["KB_EXPORT_DIR"] = str(_KB_EXPORT_DIR)
 os.environ["KB_EXPORT_SEED_PATH"] = str(_KB_EXPORT_DIR / "kb_v1.seed.json")
+# 向量索引同理：绝不能写生产 shared 目录；每个测试进程一个临时目录
+_KB_INDEX_DIR = pathlib.Path(tempfile.mkdtemp(prefix="kb-index-"))
+os.environ["KB_INDEX_DIR"] = str(_KB_INDEX_DIR)
+os.environ["KB_VECTOR_MIN_SCORE"] = "0.55"
 
 from app.core.config import get_settings  # noqa: E402
 
@@ -123,18 +127,37 @@ def _clean_tables(_prepare_db: None) -> Generator[None, None, None]:
     yield
 
 
+@pytest.fixture()
+def force_model_path(monkeypatch: pytest.MonkeyPatch) -> Generator[None, None, None]:
+    """把这些用例固定在"走模型"分支：单条高置信直出是另一条路径，单独有用例覆盖。"""
+    from app.core.config import get_settings
+
+    monkeypatch.setenv("AI_KB_DIRECT_MIN_SCORE", "1.01")
+    get_settings.cache_clear()
+    yield
+    get_settings.cache_clear()
+
+
 @pytest.fixture(autouse=True)
 def _reset_ai_state() -> Generator[None, None, None]:
-    """每个用例前后都清空限流计数并重读配置：阈值用例之间不能互相污染。"""
+    """每个用例前后都清空限流计数、向量索引缓存并重读配置：用例之间不能互相污染。"""
     from app.core.config import get_settings
+    from app.services import embeddings, kb_index
     from app.services.ai_chat import reset_limiter
     from app.services.identity_verify import reset_limiter as reset_identity_limiter
+    from tests.embedding_stub import get_fixture_embedder
 
+    # embedding 一律用预计算夹具：测试不连外网（夹具由真实 Qwen 向量生成）
+    fixture = get_fixture_embedder()
+    embeddings.set_embedding_client(fixture)
     get_settings.cache_clear()
+    kb_index.reset_cache()
     reset_limiter()
     reset_identity_limiter()
     yield
+    embeddings.set_embedding_client(fixture)
     get_settings.cache_clear()
+    kb_index.reset_cache()
     reset_limiter()
     reset_identity_limiter()
 

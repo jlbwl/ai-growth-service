@@ -32,7 +32,7 @@ from app.core.clock import now_cn
 from app.core.errors import AppError
 from app.core.logging import get_logger
 from app.db.models import KbEntryRecord, KbVersion, KbVersionEntry
-from app.services import kb, kb_export, kb_validation
+from app.services import kb, kb_export, kb_index, kb_validation
 
 VERSION_PREFIX = "kb-"
 _VERSION_PATTERN = re.compile(r"^kb-(\d{4}-\d{2}-\d{2})\.(\d+)$")
@@ -405,6 +405,13 @@ def publish(db: Session, operator: str, note: str = "") -> Dict[str, Any]:
         db.rollback()
         raise AppError("发布冲突，请重试", 6008, 409) from None
     clear_published_cache()
+
+    # 向量索引：发布即重建（新版本号 → 新索引文件落 shared）。
+    # 失败不回滚发布：检索层会按"未命中"降级，并在下一次查询时再次尝试重建。
+    try:
+        kb_index.rebuild(load_published(db))
+    except Exception as exc:  # noqa: BLE001 - 索引重建失败不能影响发布结果
+        logger.warning("[kb] 向量索引重建失败（发布已生效，检索将降级）：%s", type(exc).__name__)
 
     # 发布已生效后再导出种子文件；导出失败只记日志，绝不改变发布结果。
     try:

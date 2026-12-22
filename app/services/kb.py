@@ -1,25 +1,27 @@
-"""知识库：加载 + 检索（零外部依赖，可在 pytest 里逐条确定性验证）。
-
-为什么不用向量库/BM25 依赖：答疑问题高度集中在入驻流程这一小片语义上，
-知识条目只有几十条，中文问题用「关键词命中 + 字符二元组重叠」就足够稳定，
-而且**打分可解释**——每条命中都能回指到具体知识条目 id（验收要求可追溯）。
-引入 embedding 会多一个外部依赖与一次网络往返，对这类短问句并不划算。
+"""知识库：加载 + 向量检索（Qwen Embedding + FAISS，索引实现见 `kb_index.py`）。
 
 知识库的**线上来源是数据库**（草稿 + 发布快照，见 app/services/kb_store.py）；
 `app/knowledge/kb_v1.json` 是**自动生成的种子 + 可查阅窗口**（见 app/services/kb_export.py），
 只在空库时灌一次种子：改内容走 promo 管理端「AI 答疑知识库」并点发布，不需要改代码/重启；
 发布成功后脚本会自动重新导出该文件，手改它不会生效。
 
+检索链路（三层，职责分开）：
+1. `rank()` → `kb_index.rank_candidates()`：问题走 Qwen Embedding，在 FAISS 里做余弦 top-N；
+2. `select_hits()`：应用相似度阈值（默认 `KB_VECTOR_MIN_SCORE=0.6`）与 `TOP_K=3`；
+   低于阈值的条目**不会进入 Prompt**，直接按"未命中"走两级兜底/转人工；
+3. `direct_answer_entry()`：单条高置信命中 + 领域白名单 + 问题无多义信号时直出正文。
+
+embedding 不可用（超时/鉴权/响应异常）由 `kb_index` 抛 `EmbeddingError`，
+`ai_chat` 捕获后按"未命中"处理并转人工，绝不向上冒成 500。
+
 条目结构：id / title / body / domains / keywords / source。
-- keywords 是人工维护的领域词，权重最高（避免"审核"这种通用词压过准确条目）；
-- title/body 的字符二元组做兜底召回（用户换个说法时仍能命中）；
+- 向量化文本 = 标题 + 正文 + 关键词（见 `kb_index.entry_text`）；
 - source 记录条目来自哪份文档的哪一节，便于运营复核口径。
 """
 
 from __future__ import annotations
 
 import json
-import math
 import re
 from dataclasses import dataclass
 from functools import lru_cache
@@ -28,22 +30,17 @@ from typing import Iterable, List, Sequence, Tuple
 
 KB_PATH = Path(__file__).resolve().parent.parent / "knowledge" / "kb_v1.json"
 
-# 召回门槛：单条 2 字关键词命中即得分 2.0，低于它视为"没有可靠依据"
-MIN_SCORE = 2.0
 TOP_K = 3
-# 进入上下文的分数带：低于最高分 60% 的条目直接丢掉。
-# 用 50% 时，只要第一名分很高（例如 6+ 由长关键词命中），后面 3 分级别的弱相关条目
-# 也会被拼进 Prompt，模型容易把别条目的步骤/数字套到本问题上（答非所问的来源之一）。
-CONTEXT_SCORE_RATIO = 0.6
-
-_PUNCT = re.compile(r"[\s，。！？、,.!?;；:：\"'“”‘’（）()《》〈〉\[\]【】\-—_~…·|/\\]+")
-
-# 关键词权重：基础 2.0，长度每多一个字 +0.3（上限 +1.5），让更具体的词胜出
-_W_KEYWORD = 2.0
-_W_KEYWORD_LEN = 0.3
-_W_KEYWORD_LEN_CAP = 1.5
-_W_BODY_BIGRAM = 1.0
-_W_TITLE_BIGRAM = 0.8
+# 先取 N 个候选再按阈值过滤：候选里保留低于阈值的分数，供 trace.top_score
+# 与"第一次未命中时复述标题"的澄清话术使用（见 ai_chat）。
+CANDIDATE_K = 10
+# 澄清提示的最低余弦相似度：低于检索门槛仍可能"大概像"，但不足以交给模型。
+CLARIFY_HINT_MIN_SCORE = 0.5
+# 上下文相对分数带：除绝对阈值外，低于最高分 85% 的候选也不进 Prompt。
+# 语义检索会稳定返回一批 0.55~0.6 的"沾边"条目（如审核问题里混入 D0–D7 总览），
+# 它们会把别条目的数字/清单带进上下文，导致数字白名单放宽、max_tokens 被误判为清单题。
+# 66 条评测集实测：0.85 保住 recall 66/66，同时仍保留 27/66 的多条目上下文。
+CONTEXT_SCORE_RATIO = 0.85
 
 
 @dataclass(frozen=True)
@@ -73,16 +70,6 @@ class KnowledgeBase:
             if entry.id == entry_id:
                 return entry
         return None
-
-
-def normalize(text: str) -> str:
-    return _PUNCT.sub("", (text or "").lower())
-
-
-def bigrams(text: str) -> set[str]:
-    if len(text) < 2:
-        return {text} if text else set()
-    return {text[i : i + 2] for i in range(len(text) - 1)}
 
 
 def _build(raw: dict) -> KnowledgeBase:
@@ -127,92 +114,46 @@ def load_kb(path: str | None = None) -> KnowledgeBase:
 
 
 def clear_cache() -> None:
-    """测试用：改过知识库种子文件后重新加载。"""
+    """测试用：改过知识库种子文件后重新加载（同时清掉向量索引缓存）。"""
+    from app.services import kb_index
+
     load_seed_kb.cache_clear()
+    kb_index.reset_cache()
 
 
-def score_entry(question_norm: str, question_bi: set[str], entry: KbEntry) -> float:
-    score = 0.0
-    for kw in entry.keywords:
-        key = normalize(kw)
-        if key and key in question_norm:
-            extra = min(_W_KEYWORD_LEN * max(0, len(key) - 2), _W_KEYWORD_LEN_CAP)
-            score += _W_KEYWORD + extra
+def rank(question: str, kb_data: KnowledgeBase | None = None) -> List[Hit]:
+    """向量召回 top-N 候选（按余弦降序，可能包含低于阈值的弱相关条目）。
 
-    title_norm = normalize(entry.title)
-    title_bi = bigrams(title_norm)
-    body_bi = bigrams(normalize(entry.body))
-
-    if title_bi:
-        # 同样按长度归一：否则"是什么意思"这类通用片段会把所有条目一起抬分
-        score += _W_TITLE_BIGRAM * len(question_bi & title_bi) / math.sqrt(len(title_bi))
-    if body_bi:
-        # 除以 sqrt(长度) 抑制长条目天然占优
-        score += _W_BODY_BIGRAM * len(question_bi & body_bi) / math.sqrt(len(body_bi))
-    return round(score, 3)
-
-
-# 口语同义词：客户常说"做单"，知识库里写的是"下单 / 领单 / 交单"，字面一个都不重合，
-# 于是"如何做单"这类最典型的问题反而零召回、只能反问。这里只在**检索前**把口语词展开成
-# 库里的说法（不改知识库正文、不改评分权重、不影响数字白名单），让同一句话能命中已有条目。
-_QUERY_SYNONYMS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("做单", ("交单", "下单", "领单")),
-    # "团队人数有限制吗" 问的是 kb-register-02（一个团队名一个账号），字面却一个词都不重合
-    ("人数", ("几个账号", "多账号")),
-    # "领不到单怎么办" 对应 kb-order-01 的"没有单 / 领单"，不展开就零召回
-    ("领不到单", ("没有单", "领单")),
-    # "账号被封了" 属于登录异常，对应 kb-account-01 的"账号异常"，避免命中注册流程
-    ("被封", ("账号异常",)),
-    # "超过几天没交单会怎样" 问的是回收站规则（kb-submit-02），库里的说法是"不交单/超时"
-    ("没交单", ("不交单", "超时")),
-)
-
-
-def expand_query(question: str) -> str:
-    """把口语说法展开成知识库里的用词；没有同义词时原样返回。"""
-    value = question or ""
-    extra = [
-        word
-        for slang, words in _QUERY_SYNONYMS
-        if slang in value
-        for word in words
-    ]
-    return value + "".join(extra)
-
-
-def rank(question: str, kb: KnowledgeBase | None = None) -> List[Hit]:
-    """全部有分（>0）的条目按分数降序；不抛异常，空问题返回空列表。"""
-    kb = kb or load_kb()
-    q_norm = normalize(expand_query(question))
-    if not q_norm:
-        return []
-    q_bi = bigrams(q_norm)
-
-    scored: List[Hit] = []
-    for entry in kb.entries:
-        score = score_entry(q_norm, q_bi, entry)
-        if score > 0:
-            scored.append(Hit(entry=entry, score=score))
-    scored.sort(key=lambda h: (-h.score, h.entry.id))
-    return scored
-
-
-def select_hits(scored: Sequence[Hit], top_k: int = TOP_K) -> List[Hit]:
-    """取相对占优的几条：低于绝对门槛或低于最高分 60% 的都丢掉。
-
-    这一步同时决定"拼进 Prompt 的上下文"，所以要偏保守：宁可少给一条，
-    也不要把弱相关条目混进去让模型串用规则。
+    embedding 不可用时抛 `EmbeddingError`，由调用方决定降级话术。
     """
+    from app.services import kb_index
+
+    if not (question or "").strip():
+        return []
+    return kb_index.rank_candidates(
+        kb_data or load_kb(), question, candidates=CANDIDATE_K
+    )
+
+
+def select_hits(
+    scored: Sequence[Hit], top_k: int = TOP_K, threshold: float | None = None
+) -> List[Hit]:
+    """按余弦阈值 + 相对分数带 + top-k 过滤：低于门槛的条目绝不进入上下文。"""
     if not scored:
         return []
-    best = scored[0].score
-    threshold = max(MIN_SCORE, best * CONTEXT_SCORE_RATIO)
-    return [hit for hit in scored if hit.score >= threshold][:top_k]
+    if threshold is None:
+        from app.core.config import get_settings
+
+        threshold = float(get_settings().kb_vector_min_score)
+    limit = max(float(threshold), scored[0].score * CONTEXT_SCORE_RATIO)
+    return [hit for hit in scored if hit.score >= limit][:top_k]
 
 
-def search(question: str, kb: KnowledgeBase | None = None, top_k: int = TOP_K) -> List[Hit]:
-    """返回按分数降序的命中条目；没有可靠命中时返回空列表。"""
-    return select_hits(rank(question, kb), top_k)
+def search(
+    question: str, kb_data: KnowledgeBase | None = None, top_k: int = TOP_K
+) -> List[Hit]:
+    """返回高于相似度阈值的命中条目；没有可靠命中时返回空列表。"""
+    return select_hits(rank(question, kb_data), top_k=top_k)
 
 
 # ---------------------------------------------------------------- 清单/流程类识别
@@ -246,7 +187,7 @@ _MULTI_INTENT_MARKERS = ("和", "以及", "还有", "同时", "分别", "另外"
 def direct_answer_entry(
     hits: Sequence[Hit], question: str, min_score: float, max_question_chars: int = 40
 ) -> KbEntry | None:
-    """单条命中且匹配度很高、问题无多义信号时，返回可直出的知识条目。
+    """单条命中且余弦相似度很高、问题无多义信号时，返回可直出的知识条目。
 
     直出的是**已发布知识库正文原文**（不是硬编码话术），调用方仍须跑输出校验；
     任一条件不满足都返回 None，继续走模型。
