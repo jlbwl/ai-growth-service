@@ -45,3 +45,7 @@ uvicorn==0.57.0
 uvloop==0.24.0
 watchfiles==1.3.0
 websockets==17.4
+# 构建期依赖（非运行时）：`pip install -e . --no-deps` 需要 bdist_wheel，
+# 线上新 venv 曾因缺 wheel 报 "invalid command 'bdist_wheel'"；随依赖一起装，
+# 不再依赖系统 Python 的全局 site-packages。
+wheel==0.48.0

@@ -1,3 +1,11 @@
+[build-system]
+# 构建期依赖（不是运行时依赖）：`pip install -e .` 要产出 editable wheel，
+# 需要 setuptools 的 bdist_wheel；线上新 venv 曾因缺 wheel 报
+# `error: invalid command 'bdist_wheel'`。这里显式声明，build isolation
+# 与 --no-build-isolation 两条安装路径都有依据。
+requires = ["setuptools>=65.5.1", "wheel>=0.40"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "ai-growth-service"
 version = "0.1.0"
