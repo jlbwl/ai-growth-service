@@ -265,6 +265,10 @@ python -m scripts.backfill_events --apply --mapping order_phone_hash.json
   领域在直出白名单且问题无多义信号时，直接返回**已发布知识库正文**并跳过模型；
   正文仍过输出校验，校验不过就退回模型。执行记录 `trace.guard_stage=kb_direct`、
   `model` 为空，便于统计"省掉了多少次模型调用"。
+- **依据不足的兜底**：只把最高分 60% 以内的条目拼进上下文；System Prompt 与 User Prompt
+  都要求"只使用与问题直接相关的条目，条目不足就说没有可靠依据"。模型一旦输出该口径，
+  `ai_chat` 整段换成固定兜底话术并转人工（`trace.guard_stage=no_evidence`），
+  不允许"先编一句、再补一句不确定"。
 
 **评测**
 

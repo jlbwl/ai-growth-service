@@ -31,6 +31,10 @@ KB_PATH = Path(__file__).resolve().parent.parent / "knowledge" / "kb_v1.json"
 # 召回门槛：单条 2 字关键词命中即得分 2.0，低于它视为"没有可靠依据"
 MIN_SCORE = 2.0
 TOP_K = 3
+# 进入上下文的分数带：低于最高分 60% 的条目直接丢掉。
+# 用 50% 时，只要第一名分很高（例如 6+ 由长关键词命中），后面 3 分级别的弱相关条目
+# 也会被拼进 Prompt，模型容易把别条目的步骤/数字套到本问题上（答非所问的来源之一）。
+CONTEXT_SCORE_RATIO = 0.6
 
 _PUNCT = re.compile(r"[\s，。！？、,.!?;；:：\"'“”‘’（）()《》〈〉\[\]【】\-—_~…·|/\\]+")
 
@@ -153,6 +157,14 @@ def score_entry(question_norm: str, question_bi: set[str], entry: KbEntry) -> fl
 # 库里的说法（不改知识库正文、不改评分权重、不影响数字白名单），让同一句话能命中已有条目。
 _QUERY_SYNONYMS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("做单", ("交单", "下单", "领单")),
+    # "团队人数有限制吗" 问的是 kb-register-02（一个团队名一个账号），字面却一个词都不重合
+    ("人数", ("几个账号", "多账号")),
+    # "领不到单怎么办" 对应 kb-order-01 的"没有单 / 领单"，不展开就零召回
+    ("领不到单", ("没有单", "领单")),
+    # "账号被封了" 属于登录异常，对应 kb-account-01 的"账号异常"，避免命中注册流程
+    ("被封", ("账号异常",)),
+    # "超过几天没交单会怎样" 问的是回收站规则（kb-submit-02），库里的说法是"不交单/超时"
+    ("没交单", ("不交单", "超时")),
 )
 
 
@@ -186,11 +198,15 @@ def rank(question: str, kb: KnowledgeBase | None = None) -> List[Hit]:
 
 
 def select_hits(scored: Sequence[Hit], top_k: int = TOP_K) -> List[Hit]:
-    """取相对占优的几条：低于绝对门槛或低于最高分一半的都丢掉。"""
+    """取相对占优的几条：低于绝对门槛或低于最高分 60% 的都丢掉。
+
+    这一步同时决定"拼进 Prompt 的上下文"，所以要偏保守：宁可少给一条，
+    也不要把弱相关条目混进去让模型串用规则。
+    """
     if not scored:
         return []
     best = scored[0].score
-    threshold = max(MIN_SCORE, best * 0.5)
+    threshold = max(MIN_SCORE, best * CONTEXT_SCORE_RATIO)
     return [hit for hit in scored if hit.score >= threshold][:top_k]
 
 

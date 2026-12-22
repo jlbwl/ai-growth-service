@@ -220,6 +220,42 @@ def test_output_validation_rejects_number_outside_kb(client, db_session, live_ll
     assert trace.blocked_reason.startswith("number_not_allowed")
 
 
+def test_model_no_evidence_becomes_fixed_fallback_and_handoff(client, db_session, live_llm) -> None:
+    """模型说"条目不足以回答"时，不允许它自己组织拒答话术：整段换代码兜底并转人工。"""
+    from app.services.llm_client import NO_EVIDENCE_SENTENCE
+
+    stub = StubModel(answer="审核一般不会超过一周。" + NO_EVIDENCE_SENTENCE)
+    override_chat_model(stub)
+    try:
+        resp = _post(client, "审核要多久")
+    finally:
+        clear_chat_model()
+
+    data = resp.json()["data"]
+    assert data["reply"] == ai_guard.FALLBACK_REPLY
+    assert data["handoff"] is True
+    assert "一周" not in data["reply"]
+
+    trace = _traces(db_session)[0]
+    assert trace.guard_stage == "no_evidence"
+    assert trace.blocked_reason == "model_no_evidence"
+    tasks = list(db_session.execute(select(HumanTask)).scalars())
+    assert len(tasks) == 1
+
+
+def test_user_prompt_has_grounding_rules_and_dedupes_entries() -> None:
+    """紧邻问题的这一轮必须带"条目不足就明说"的出口，重复正文只拼一次。"""
+    from app.services.llm_client import build_user_prompt
+
+    prompt = build_user_prompt(
+        "怎么交单",
+        [("kb-a", "标题 A", "同一段正文"), ("kb-b", "标题 B", "同一段正文")],
+    )
+    assert "只使用与问题直接相关条目的原文作答" in prompt
+    assert "不足以回答" in prompt
+    assert prompt.count("同一段正文") == 1
+
+
 def test_llm_error_falls_back_to_human(client, db_session, live_llm) -> None:
     stub = StubModel(error=LLMError("模型暂时不可用"))
     override_chat_model(stub)
@@ -522,6 +558,22 @@ def test_system_prompt_has_history_instruction() -> None:
 
     assert "结合历史对话上下文" in SYSTEM_PROMPT
     assert "不要脱离语境单独判断" in SYSTEM_PROMPT
+
+
+def test_all_prompts_forbid_answering_without_evidence() -> None:
+    """三套人设都要有同一个出口：条目不足 → 固定拒答句，而不是拿相邻条目的内容顶上。"""
+    from app.services.llm_client import (
+        NO_EVIDENCE_SENTENCE,
+        SYSTEM_PROMPT,
+        SYSTEM_PROMPT_ONBOARDING,
+        SYSTEM_PROMPT_SERVICE,
+    )
+
+    for prompt in (SYSTEM_PROMPT, SYSTEM_PROMPT_ONBOARDING, SYSTEM_PROMPT_SERVICE):
+        assert "唯一事实来源" in prompt
+        assert NO_EVIDENCE_SENTENCE in prompt
+        assert "不得套用" in prompt
+        assert "历史" in prompt
 
 
 def test_contextual_reference_short_text_goes_to_model(client, db_session, live_llm, monkeypatch) -> None:

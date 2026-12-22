@@ -27,7 +27,7 @@ from app.db.models import Base, Conversation, HumanTask, Message
 from app.services import ai_guard, kb_store
 from app.services.ai_chat import answer_question, reset_limiter
 from app.services.ai_guard import FALLBACK_REPLY
-from app.services.llm_client import ChatModel, DashScopeClient
+from app.services.llm_client import CONTEXT_HEADER, QUESTION_HEADER, ChatModel, DashScopeClient
 from app.services.rate_limit import Limits, RateLimiter
 
 DATA_DIR = pathlib.Path(__file__).resolve().parent.parent / "tests" / "data"
@@ -52,8 +52,8 @@ class ExtractiveModel:
         history: list[tuple[str, str]] | None = None,
         max_tokens: int | None = None,
     ) -> str:
-        marker = user_prompt.find("用户问题：")
-        context = user_prompt[len("知识条目：") : marker] if marker > 0 else user_prompt
+        marker = user_prompt.find(QUESTION_HEADER)
+        context = user_prompt[len(CONTEXT_HEADER) : marker] if marker > 0 else user_prompt
         first_block = context.strip().split("\n\n")[0]
         lines = [line.strip() for line in first_block.splitlines() if line.strip()]
         body = lines[1] if len(lines) > 1 else first_block

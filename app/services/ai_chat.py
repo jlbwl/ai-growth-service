@@ -263,7 +263,12 @@ def recent_history(
     return history
 
 
-NO_MATCH_STAGES = ("no_recall", "low_confidence", "clarify", "persona_ambiguous")
+NO_MATCH_STAGES = ("no_recall", "low_confidence", "clarify", "persona_ambiguous", "no_evidence")
+
+# 模型自己判定"知识条目不足以回答"时只能输出固定口径（见 llm_client.NO_EVIDENCE_SENTENCE）。
+# 这里再兜一层：只要答案里出现这句，就整段换成代码兜底话术并转人工——
+# 避免模型"先编半句、再补一句不确定"，那种回答对外仍然是错误信息。
+NO_EVIDENCE_MARKERS = ("没有可靠依据", "没有相关依据")
 
 
 def recent_no_match_count(db: Session, conv_id: str) -> int:
@@ -680,6 +685,12 @@ def answer_question(
                     if violation:
                         stage = "output_invalid"
                         reason = violation
+                        reply = ai_guard.fallback_reply(channel, persona_for_copy)
+                        handoff = True
+                    elif any(marker in raw_answer for marker in NO_EVIDENCE_MARKERS):
+                        # 模型明确说"条目不足以回答"：采用代码兜底话术，并转人工。
+                        stage = "no_evidence"
+                        reason = "model_no_evidence"
                         reply = ai_guard.fallback_reply(channel, persona_for_copy)
                         handoff = True
                     else:

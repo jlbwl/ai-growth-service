@@ -81,6 +81,22 @@ def test_doing_order_slang_hits_existing_entries() -> None:
     assert {"kb-order-01", "kb-submit-01"} & {hit.entry.id for hit in hits}
 
 
+def test_paraphrases_reach_existing_entries() -> None:
+    """常见口语换个说法仍要命中已有条目：这些说法与知识库用词零字面重合。"""
+    assert kb.search("团队人数有限制吗")[0].entry.id == "kb-register-02"
+    assert kb.search("领不到单怎么办")[0].entry.id == "kb-order-01"
+    assert kb.search("我的账号被封了")[0].entry.id == "kb-account-01"
+    assert kb.search("超过三天没交单会怎样")[0].entry.id == "kb-submit-02"
+
+
+def test_select_hits_drops_weak_tail() -> None:
+    """只保留最高分 60% 以上的条目：弱相关条目拼进 Prompt 会让模型串用规则。"""
+    data = kb.load_kb()
+    best, weak = data.entries[0], data.entries[1]
+    assert [h.entry.id for h in kb.select_hits([kb.Hit(best, 6.0), kb.Hit(weak, 3.5)])] == [best.id]
+    assert len(kb.select_hits([kb.Hit(best, 6.0), kb.Hit(weak, 3.8)])) == 2
+
+
 def test_normal_set_recall_rate() -> None:
     """正常题集：期望条目必须出现在召回的 top3 里，命中率 ≥85%。"""
     cases = load_qa("qa_normal.jsonl")
