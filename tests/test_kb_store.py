@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+from datetime import date, datetime, time, timedelta
+
 import pytest
 from sqlalchemy import select
 
-from app.core.clock import now_cn
 from app.core.errors import AppError
 from app.db.models import AiTrace, KbEntryRecord, KbVersion, KbVersionEntry
 from app.services import kb_store
@@ -137,15 +138,17 @@ def test_publish_version_keeps_growing_across_days(db_session, monkeypatch) -> N
     seed = load_seed_kb()
     seed_key = kb_store.version_key(seed.version)
     assert seed_key[0]
+    # 基准日期跟着种子版本走：种子每发布一次版本日期就前进，写死日期会让用例随种子失效
+    seed_day = date.fromisoformat(seed_key[0])
 
-    clock = {"now": now_cn().replace(year=2026, month=12, day=18, hour=10, minute=0)}
+    clock = {"now": datetime.combine(seed_day + timedelta(days=1), time(10, 0))}
     monkeypatch.setattr(kb_store, "now_cn", lambda: clock["now"])
 
     first = kb_store.publish(db_session, "admin-1", "第一天第一次")["version"]
     second = kb_store.publish(db_session, "admin-1", "第一天第二次")["version"]
-    clock["now"] = clock["now"].replace(day=19)
+    clock["now"] += timedelta(days=1)
     third = kb_store.publish(db_session, "admin-1", "第二天")["version"]
-    clock["now"] = clock["now"].replace(day=1)  # 时钟回拨到更早的日期
+    clock["now"] -= timedelta(days=30)  # 时钟回拨到更早的日期
     fourth = kb_store.publish(db_session, "admin-1", "时钟回拨")["version"]
 
     keys = [kb_store.version_key(item) for item in (seed.version, first, second, third, fourth)]
@@ -155,7 +158,8 @@ def test_publish_version_keeps_growing_across_days(db_session, monkeypatch) -> N
     assert kb_store.version_key(first)[1] == seed_key[1] + 1
     assert kb_store.version_key(third)[1] > kb_store.version_key(second)[1]
     # 时钟回拨：日期取历史最大值，序号继续 +
-    assert fourth.startswith("kb-2026-12-19.")
+    assert fourth.rsplit(".", 1)[0] == third.rsplit(".", 1)[0]
+    assert fourth.endswith(f".{kb_store.version_key(third)[1] + 1}")
 
 
 def test_publish_refuses_when_all_entries_disabled(db_session) -> None:

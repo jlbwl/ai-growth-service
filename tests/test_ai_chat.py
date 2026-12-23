@@ -641,6 +641,24 @@ def test_all_prompts_forbid_answering_without_evidence() -> None:
         assert "历史" in prompt
 
 
+def test_all_prompts_forbid_summarizing_list_counts() -> None:
+    """清单/区间不许做数量归纳：D0–D7 不能说"共 X 步"，1–3 天不能说"2 天"。
+
+    线上事故：模型把「D0–D7」归纳成"共 8 步"，数字不在知识条目原文里，
+    被输出白名单判成编造 → 整段换成兜底话术并转人工。
+    """
+    from app.services.llm_client import (
+        SYSTEM_PROMPT,
+        SYSTEM_PROMPT_ONBOARDING,
+        SYSTEM_PROMPT_SERVICE,
+    )
+
+    for prompt in (SYSTEM_PROMPT, SYSTEM_PROMPT_ONBOARDING, SYSTEM_PROMPT_SERVICE):
+        assert "不得对资料里的清单或区间做数量归纳" in prompt
+        assert "共 X 步" in prompt
+        assert "中间值" in prompt
+
+
 def test_contextual_reference_short_text_goes_to_model(client, db_session, live_llm, monkeypatch) -> None:
     """「你帮我梳理啊」这类指代短句：有上下文时交给模型，不当独立问题检索、不转人工。"""
     from app.services import ai_chat as ai_chat_module
